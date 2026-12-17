@@ -112,10 +112,11 @@ bool Runtime::check_park_pool_ram() {
     return false;
 }
 
-size_t Runtime::park_prefault_segments(int64_t positions) {
-    size_t target = 0;
+size_t Runtime::park_prefault_segments(int64_t positions, size_t* cells) {
+    size_t target = 0, bytes = 0;
     if (positions > 0 && positions >= o.conversation_cache_min_tokens)
-        (void) slot_session(0).park_cells_bytes(positions, target);
+        bytes = slot_session(0).park_cells_bytes(positions, target);
+    if (cells) *cells = bytes;
     return target;
 }
 
@@ -172,7 +173,8 @@ void Runtime::set_park_prefault_target(int64_t positions, bool exact, int slot) 
         o.prompt_cache <= 0 || park_prefault_disabled_.load()) return;
     if (!exact && park_prefault_pos_ >= 0 && positions >= park_prefault_pos_ &&
         positions - park_prefault_pos_ < 256) return;
-    const size_t target = park_prefault_segments(positions);
+    size_t cells = 0;
+    const size_t target = park_prefault_segments(positions, &cells);
     if (target == 0 && !park_pool_active()) {
         park_prefault_pos_ = positions;
         return;
@@ -186,6 +188,9 @@ void Runtime::set_park_prefault_target(int64_t positions, bool exact, int slot) 
     const size_t base = pool.bytes() / basalt::core::ConversationBuffer::segment_bytes;
     if (base == target) return;
     if (park_prefault_ && park_prefault_->target() == target) return;
+    // A partial reserve is useless if even the KV image would not fit. Credit already recycled
+    // segments; the worker still checks each allocation and an actual park admits the full state.
+    if (!park_prefault_ && !capture_admit(cells - std::min(cells, pool.bytes()), untiered_park_floor())) return;
     try {
         if (!park_prefault_) park_prefault_ = std::make_shared<basalt::core::ConversationPrefault>(base);
         if (!park_prefault_worker_.joinable())

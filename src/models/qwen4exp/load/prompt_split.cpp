@@ -367,6 +367,9 @@ int prompt_split(Context& context) {
     for (auto& step : *context.after)
         if (!step(err)) return fatal_start_error(err);
     context.after->clear();
+    // The load streams and the split stages' widening have consumed the host copies.
+    *context.reads = {};
+    basalt::core::hc8_set_table({});
     drive.d.peer = peer.valid() ? &peer : nullptr;
 
     context.read_cap = read_cap;

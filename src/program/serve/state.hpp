@@ -132,7 +132,7 @@ public:
     bool capture_admit_shedding(uint64_t need, uint64_t floor);
     uint64_t untiered_park_floor() const;
     size_t park_recycle_limit(std::optional<size_t> full_segments = std::nullopt);
-    size_t park_prefault_segments(int64_t positions);
+    size_t park_prefault_segments(int64_t positions, size_t* cells = nullptr);
     void prefault_during_decode(int64_t positions, int slot = 0);
     void prefault_during_prefill(int64_t positions, int slot);
     size_t park_warm_credit(int64_t positions, int slot);
