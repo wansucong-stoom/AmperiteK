@@ -516,6 +516,7 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
 // NVFP4 random weights with the pack's magnitudes: block values in the thousands, FP32 per-expert scales in the
 // blob's tail bring them back ({s_gate, s_up, s_down, 0}, s_gate == s_up).
 std::vector<uint8_t> synthetic_nvfp4_blob(const cpu::NativeFmt& f, int seed) {
+    const int64_t H = f.n_embd, FF = f.n_ff;
     std::vector<uint8_t> blob(f.bytes);
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -560,6 +561,7 @@ const ggml_type_traits_cpu* x86_table(bool avx2, ggml_type t) {
 const ggml_type_traits_cpu* x86_nvfp4_table(bool avx2) { return x86_table(avx2, GGML_TYPE_NVFP4); }
 
 int check_nvfp4_multi(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, bool avx2) {
+    const int64_t H = f.n_embd, FF = f.n_ff;
     const char* isa = avx2 ? "avx2" : "avx512";
     if (!avx2 && !cpu::cpu_avx512_ok()) { std::printf("          nvfp4 multi-token avx512: no AVX-512 on this CPU\n"); return 0; }
     if (avx2 && !cpu::cpu_avx2_ok()) { std::printf("          nvfp4 multi-token avx2: no AVX2 on this CPU\n"); return 0; }
@@ -657,6 +659,7 @@ int check_nvfp4_multi(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob,
 
 int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
                     cudaStream_t s) {
+    const int64_t H = f.n_embd, FF = f.n_ff;
     int failures = 0;
     float sc[4];
     std::memcpy(sc, blob.data() + f.bytes - f.tail, sizeof sc);
@@ -801,8 +804,9 @@ int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, i
 //  - a microbench line: one token, the blob L2-resident.
 int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const std::vector<float>& x,
               const std::vector<float>& G, const std::vector<float>& U, const std::vector<float>& D, const float* sc,
-              const std::vector<float>& ref, const std::vector<float>& got_c, cudaStream_t s) {
+               const std::vector<float>& ref, const std::vector<float>& got_c, cudaStream_t s) {
     namespace K = basalt::kernels;
+    const int64_t H = f.n_embd, FF = f.n_ff;
     int failures = 0;
     if (!K::native_expert_supported(f.gu_type, f.d_type, H, FF)) {
         std::printf("          gpu: NVFP4 is not a pair the GPU expert kernels take  FAIL\n");
@@ -877,6 +881,13 @@ int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const s
         }
     }
     const double eg = rel(gate, rg), eu = rel(up, ru), eo = rel(got, ro), e = rel(got, ref), ecg = rel(got, got_c);
+    double max_abs = 0, max_rel = 0;
+    for (size_t j = 0; j < got.size(); ++j) {
+        const double d = std::abs((double) got[j] - ro[j]);
+        max_abs = std::max(max_abs, d);
+        if (ro[j] != 0.0f) max_rel = std::max(max_rel, d / std::abs((double) ro[j]));
+    }
+    std::printf("          gpu down vs double on q8_1: max abs %.3e rel %.3e\n", max_abs, max_rel);
     const bool ok = ce == cudaSuccess && eg < 1e-5 && eu < 1e-5 && eo < 1e-5 && e < 3e-2 && std::isfinite(e);
     std::printf("          gpu: gate %.2e up %.2e down %.2e vs double on its own q8_1 x/h; vs double ref %.2e; "
                 "cpu-gpu %.2e  %s\n", eg, eu, eo, e, ecg, ok ? "ok" : "FAIL");

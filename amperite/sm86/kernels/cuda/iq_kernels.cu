@@ -1550,7 +1550,10 @@ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1 split; the per-expe
         W r;
 #pragma unroll
         for (int i = 0; i < 2; ++i) r.v[i] = get_int_from_table_16(get_int_b4(b->qs, 2 * iqs + i), kvalues_fp4);
-        r.d4 = nvfp4_scale_dev(b->d[iqs]);
+        // Position the exponent and mantissa in a half, then undo the bias difference
+        // exactly in float. The zero exponent covers subnormals in both formats.
+        const unsigned code = b->d[iqs] & 127u;
+        r.d4 = __half2float(__ushort_as_half((unsigned short) (code == 127 ? 0 : code << 7))) * 128.f;
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1625,7 +1628,17 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
     };
-    if constexpr (KC > 0) {
+    if constexpr (TY == 40 && KC == 128) {
+        // Four fixed steps, with the same sub-block in every step.
+        const int sub = lane & 3, base = lane >> 2;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const auto w = S::load(row, base + 8 * i, sub);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + 2 * base + 16 * i, sub);
+        }
+    } else if constexpr (KC > 0) {
 #pragma unroll
         for (int k = lane; k < KC; k += 32) call(k);
     } else {
@@ -1887,8 +1900,8 @@ constexpr int GRP_NC = 6;
 // MXFP8 rows of 2304 values at 3 blocks an SM (80 registers, no spill) instead of 1 (133)
 template<int TG, int KC> inline constexpr int kGuMultiMinBlocks = TG == 46 && KC == 288 ? 3 : 1;
 
-template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, int KC = 0>
-__global__ void __launch_bounds__(256, (kGuMultiMinBlocks<TG, KC>)) native_gu_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
+template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, int KC = 0, int Columns = GRP_NC>
+__global__ void __launch_bounds__(256, (Columns == 4 ? 4 : kGuMultiMinBlocks<TG, KC>)) native_gu_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_tok,
@@ -1913,8 +1926,8 @@ __global__ void __launch_bounds__(256, (kGuMultiMinBlocks<TG, KC>)) native_gu_mu
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         [[maybe_unused]] const float sc = expert_out_scale<TG>(grp_ptr[g], L, is_up ? 1 : 0);
-        for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e);
+        for (int e = e0; e < e1; e += Columns) {
+            const int n = min(Columns, e1 - e);
             if (n == 1) {
                 const int off1[1] = { ent_tok[e] * xb };
                 float s1[1];
@@ -1926,16 +1939,17 @@ __global__ void __launch_bounds__(256, (kGuMultiMinBlocks<TG, KC>)) native_gu_mu
                 float s2[2];
                 row_dot_multi<TG, 2, true, STAGE_GRID, KC>(wr, xq, off2, 2, nb, lane, s2, s_grid);
                 tail_scale<TG>(s2, sc);
-                if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
+                if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = lane == 0 ? s2[0] : s2[1];
             } else {
-                int off[GRP_NC];
+                int off[Columns];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
-                float s[GRP_NC];
-                row_dot_multi<TG, GRP_NC, false, STAGE_GRID, KC>(wr, xq, off, n, nb, lane, s, s_grid);
+                for (int c = 0; c < Columns; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
+                float s[Columns];
+                // The fourth column repeats the third for a group of three. Only live columns store.
+                row_dot_multi<TG, Columns, Columns == 4, STAGE_GRID, KC>(wr, xq, off, n, nb, lane, s, s_grid);
                 tail_scale<TG>(s, sc);
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c)
+                for (int c = 0; c < Columns; ++c)
                     if (c < n && lane == c) dst[(size_t) (e + c) * L.n_ff + r] = s[c];
             }
         }
@@ -2802,7 +2816,13 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
             for (int c = 0; c < NC; ++c)
                 if (EXACT_N || c < n) a[i][c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
         };
-        if constexpr (KC > 0) {
+        if constexpr (TY == 40 && KC == 32) {
+            const int sub = t & 3, base = (t >> 2) + 2 * i;
+            const auto w = S::load(row, base, sub);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n) a[i][c] += S::apply(w, x + off[c] + 2 * base, sub);
+        } else if constexpr (KC > 0) {
 #pragma unroll
             for (int k = t + 8 * i; k < KC; k += 32) call(k);
         } else {
@@ -2846,13 +2866,14 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
     if (r >= L.n_embd) return;   // whole 8-lane groups leave together: the shuffles stay within the group
     const int K = (int) (down_k(TD, L.n_ff) / Fmt<TD>::qk) * Fmt<TD>::ipb, hb = (int) (down_k(TD, L.n_ff) / 32);
     constexpr int kSub8Kc = KC;
+    constexpr int columns = TD == 40 && KC == 32 ? 4 : GRP_NC;
     const size_t w_off = L.down_off + (size_t) r * L.d_row;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
-        for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e);
+        for (int e = e0; e < e1; e += columns) {
+            const int n = min(columns, e1 - e);
             if (n == 1) {
                 const int off1[1] = { e * hb };
                 float s1[1];
@@ -2866,14 +2887,14 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
                 tail_scale<TD>(s2, sc);
                 if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
             } else {
-                int off[GRP_NC];
+                int off[columns];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
-                float s[GRP_NC];
-                row_dot_sub8<TD, GRP_NC, false, kSub8Kc>(wr, hq, off, n, K, t, s);
+                for (int c = 0; c < columns; ++c) off[c] = (e + min(c, n - 1)) * hb;
+                float s[columns];
+                row_dot_sub8<TD, columns, columns == 4, kSub8Kc>(wr, hq, off, n, K, t, s);
                 tail_scale<TD>(s, sc);
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c)
+                for (int c = 0; c < columns; ++c)
                     if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
             }
         }
@@ -4073,6 +4094,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 #undef GU_MIX_CASE
             default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
+    } else if (!v1 && !g_old_kernels && L.gu_type == 40 && L.n_embd == 2048 && L.n_ff == 512 && cap_entries <= 64) {
+        native_gu_multi_kernel<40, false, 128, 4><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else if (BASALT_CUDA_CC >= 90 && !v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide && cap_groups <= kNvMaxGroups &&
                L.n_embd == 2304 && L.n_ff % 16 == 0) {
         launch_gu_stream<40, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);

@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <numeric>
 #include <random>
 #include <string>
@@ -324,6 +325,117 @@ double diff_over_rms(const std::vector<uint32_t>& ref, const std::vector<uint32_
     return std::sqrt(dd / ss);
 }
 
+// Check the raw gate/up rows before the nonlinear step can mask a difference.
+void check_short_gu(cudaStream_t s) {
+    std::mt19937 rng(5741);
+    Setup S(40, 40, 2048, 512, 4, 8, 3, rng, s);
+    std::vector<uint8_t> weights(S.slot * 3), x(4 * 64 * 36);
+    ck(cudaMemcpy(weights.data(), S.blobs, weights.size(), cudaMemcpyDeviceToHost), "weights");
+    ck(cudaMemcpy(x.data(), S.xq, x.size(), cudaMemcpyDeviceToHost), "activation");
+    constexpr int values[] = {0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
+    std::vector<float> old(2 * S.cap * 512), candidate(old.size());
+    std::vector<float> prior(S.out_floats), actual(S.out_floats);
+    std::vector<uint8_t> hq(16 * 36 * S.cap);
+    size_t down_checked = 0, down_errors = 0, cancellation = 0, gpu_diff = 0, tree_diff = 0;
+    double dma = 0, dmr = 0, scaled_err = 0;
+    size_t bad = 0, checked = 0;
+    double ma = 0, mr = 0;
+    for (int size : {1, 2, 3, 4, 5, 8}) {
+        std::vector<int32_t> tok(size * 3), dst(size * 3);
+        std::iota(dst.begin(), dst.end(), 0);
+        for (int i = 0; i < size * 3; ++i) tok[i] = (i + size) % 4;
+        S.plan_exact({0, 1, 2}, {size, size, size}, tok, dst, 0);
+        for (bool v1 : {true, false}) {
+            k::native_grouped_set_v1(v1);
+            ck(cudaMemsetAsync(S.scr, v1 ? 0xaa : 0xbb, S.scr_bytes, s), "clear");
+            S.call(2, s);
+            ck(cudaStreamSynchronize(s), "raw GU");
+            auto& buf = v1 ? old : candidate;
+            ck(cudaMemcpy(buf.data(), S.scr, buf.size() * 4, cudaMemcpyDeviceToHost), "raw GU rows");
+            auto& down = v1 ? prior : actual;
+            ck(cudaMemcpy(down.data(), S.out, down.size() * 4, cudaMemcpyDeviceToHost), "down rows");
+        }
+        ck(cudaMemcpy(hq.data(), S.scr + 3 * S.cap * 512 * 4, hq.size(), cudaMemcpyDeviceToHost), "hq");
+        for (int i = 0; i < size * 3; ++i) {
+            const uint8_t* base = weights.data() + S.slot * (i / size);
+            float down_scale;
+            std::memcpy(&down_scale, base + S.L.bytes - 8, 4);
+            for (int row = 0; row < 2048; ++row) {
+                double sum = 0, magnitude = 0;
+                float tree[32];
+                for (int group = 0; group < 32; ++group) {
+                    const uint8_t* w = base + S.L.down_off + (row * 8 + group / 4) * 36;
+                    const uint8_t* y = hq.data() + (i * 16 + group / 2) * 36;
+                    const int code = w[group % 4] & 127;
+                    const double sw = code == 127 ? 0 : code < 8 ? code / 1024. : std::ldexp(8 + (code & 7), (code >> 3) - 11);
+                    const int h = y[0] | (y[1] << 8);
+                    const double sx = (h >> 10) ? std::ldexp(1024 + (h & 1023), (h >> 10) - 25) : std::ldexp(h, -24);
+                    int dot = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        const int b = w[4 + (group % 4) * 8 + j % 8];
+                        dot += values[j < 8 ? b & 15 : b >> 4] * (int8_t)y[4 + (group % 2) * 16 + j];
+                    }
+                    const double term = sw * sx * dot;
+                    sum += term;
+                    magnitude += std::abs(term);
+                    tree[group] = float(term);
+                }
+                for (int d = 16; d; d >>= 1)
+                    for (int j = 0; j < d; ++j) tree[j] += tree[j + d];
+                const float expected = tree[0] * down_scale;
+                sum *= down_scale;
+                magnitude *= std::abs(down_scale);
+                const int p = i * 2048 + row;
+                const double err = std::abs(actual[p] - sum);
+                const bool gpu_bad = std::memcmp(&actual[p], &prior[p], 4) != 0;
+                const bool tree_bad = std::memcmp(&actual[p], &expected, 4) != 0;
+                gpu_diff += gpu_bad;
+                tree_diff += tree_bad;
+                cancellation += err > 2.e-5 * std::max(1., std::abs(sum));
+                // Exact short scales, one rounded dot product, five adds and a tail scale.
+                // Bound roundoff by the absolute terms, including near cancellation.
+                down_errors += gpu_bad || tree_bad || !std::isfinite(err) || err > magnitude * 0x1p-21;
+                if (magnitude > 0) scaled_err = std::max(scaled_err, err / magnitude);
+                dma = std::max(dma, err);
+                dmr = std::max(dmr, err / std::max(1.e-12, std::abs(sum)));
+                ++down_checked;
+            }
+            for (int row = 0; row < 1024; ++row) {
+                double sum = 0;
+                for (int group = 0; group < 128; ++group) {
+                    const uint8_t* w = base + (row * 32 + group / 4) * 36;
+                    const uint8_t* y = x.data() + (tok[i] * 64 + group / 2) * 36;
+                    const int code = w[group % 4] & 127;
+                    const double sw = code == 127 ? 0 : code < 8 ? code / 1024. : std::ldexp(8 + (code & 7), (code >> 3) - 11);
+                    const int h = y[0] | (y[1] << 8);
+                    const double sx = (h >> 10) ? std::ldexp(1024 + (h & 1023), (h >> 10) - 25) : std::ldexp(h, -24);
+                    int dot = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        const int b = w[4 + (group % 4) * 8 + j % 8];
+                        dot += values[j < 8 ? b & 15 : b >> 4] * (int8_t)y[4 + (group % 2) * 16 + j];
+                    }
+                    sum += sw * sx * dot;
+                }
+                float scale;
+                std::memcpy(&scale, base + S.L.bytes - 16 + (row / 512) * 4, 4);
+                sum *= scale;
+                const int p = (row / 512 * S.cap + i) * 512 + row % 512;
+                const double err = std::abs(candidate[p] - sum);
+                bad += std::memcmp(&candidate[p], &old[p], 4) != 0 || !std::isfinite(err) ||
+                       err > 2.e-5 * std::max(1., std::abs(sum));
+                ma = std::max(ma, err);
+                mr = std::max(mr, err / std::max(1.e-12, std::abs(sum)));
+                ++checked;
+            }
+        }
+    }
+    std::printf("raw GU %zu errors %zu double abs %.5g rel %.5g\n", checked, bad, ma, mr);
+    std::printf("raw down %zu errors %zu double abs %.5g rel %.5g\n", down_checked, down_errors, dma, dmr);
+    std::printf("down gpu bit differences %zu CPU tree bit differences %zu scaled %.6g cancellation %zu\n",
+                gpu_diff, tree_diff, scaled_err, cancellation);
+    if (bad || down_errors) ++g_fail;
+}
+
 // A format with its own fixed summation order (MXFP8 at 2304 x 1152): T tokens x 8 of 24 experts in groups of up to T
 // entries. Every entry's output row must be BITWISE the same as when it runs alone (one group of one entry) and when the
 // pairs are grouped another way (each group reversed, from a later entry on, the groups in reverse order); against v1 it must
@@ -361,6 +473,14 @@ void check_invariant(int type, int64_t H, int64_t FF, int tokens, cudaStream_t s
     const auto ref = run(true), got = run(false);
     const double rel = diff_over_rms(ref, got, (size_t) pairs * (size_t) H);
     int bad = rel > 1e-4 || !std::isfinite(rel);
+    if (type == 40 && H == 2048 && FF == 512) {
+        uint64_t hash = 14695981039346656037ull;
+        for (size_t i = 0; i < (size_t) pairs * H; ++i) {
+            if (ref[i] != got[i]) bad = 1;
+            hash = (hash ^ got[i]) * 1099511628211ull;
+        }
+        std::printf("  T %d output %016llx\n", tokens, (unsigned long long) hash);
+    }
     // regrouped: each group reversed, in reverse order, from entry `tokens` on (the call writes the same destinations)
     {
         std::vector<int> b2(blob.rbegin(), blob.rend()), s2(sizes.rbegin(), sizes.rend());
@@ -396,6 +516,35 @@ void check_invariant(int type, int64_t H, int64_t FF, int tokens, cudaStream_t s
     std::printf("%-8s/%-7s %5lld x %4lld  T %2d  %zu groups: vs v1 rms diff / rms %.2g, regrouped and %d pairs alone %s\n",
                 name_of(type), name_of(type), (long long) H, (long long) FF, tokens, sizes.size(), rel, alone,
                 bad ? "FAIL" : "bitwise equal");
+    g_fail += bad;
+}
+
+// Exercise every scale byte in the grouped gate, up and down dots, including the ignored high bit.
+void check_nvfp4_scales(cudaStream_t s) {
+    std::mt19937 rng(109);
+    Setup a(40, 40, 2048, 512, 8, 1, 1, rng, s);
+    std::vector<uint8_t> blob(a.L.bytes);
+    ck(cudaMemcpy(blob.data(), a.blobs, blob.size(), cudaMemcpyDeviceToHost), "scale input");
+    const float tail[4] = {4e-5f, 4e-5f, 9e-5f, 0.f};
+    const size_t weights = blob.size() - sizeof tail;
+    for (size_t i = 0; i < weights / 36; ++i)
+        for (int j = 0; j < 4; ++j) blob[36 * i + j] = (uint8_t) (i * 5 + j);
+    std::memcpy(blob.data() + weights, tail, sizeof tail);
+    ck(cudaMemcpy(a.blobs, blob.data(), blob.size(), cudaMemcpyHostToDevice), "scale weights");
+    uint64_t hash = 14695981039346656037ull;
+    int bad = 0;
+    for (int n = 1; n <= 8; ++n) {
+        std::vector<int32_t> order(n);
+        std::iota(order.begin(), order.end(), 0);
+        a.plan_exact({0}, {n}, order, order, 0);
+        const auto ref = a.result(true, 0, 0, s), got = a.result(false, 0, 0x7f, s);
+        if (ref != got) ++bad;
+        for (int i = 0; i < n * 2048; ++i) {
+            if ((got[i] & 0x7f800000u) == 0x7f800000u) ++bad;
+            hash = (hash ^ got[i]) * 1099511628211ull;
+        }
+    }
+    std::printf("  NVFP4 scales 256, widths 1..8: hash %016llx, failures %d\n", (unsigned long long) hash, bad);
     g_fail += bad;
 }
 
@@ -462,6 +611,93 @@ float median(std::vector<float> v) {
     return v[v.size() / 2];
 }
 
+// Forty distinct layer plans and weight ranges. Keep the grid fixed between the two prefetch modes.
+void bench_plans(cudaStream_t s, const std::string& path) {
+    std::ifstream in(path);
+    std::mt19937 rng(3169);
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "event");
+    ck(cudaEventCreate(&e1), "event");
+    for (int width = 1; width <= 8; ++width) {
+        Setup S(40, 40, 2048, 512, width, 8, 32, rng, s);
+        struct Plan { int n, entries, start[65], dst[64], tok[64]; unsigned long long ptr[64]; };
+        std::vector<Plan> plans(40);
+        int groups = 0;
+        for (auto& p : plans) {
+            int t;
+            if (!(in >> t >> p.n) || t != width || p.n < 0 || p.n > S.cap) std::exit(2);
+            groups += p.n;
+            for (int g = 0; g < p.n; ++g) {
+                int size;
+                if (!(in >> size) || size < 1 || size > width || p.entries + size > S.cap) std::exit(2);
+                for (int j = 0; j < size; ++j) {
+                    auto& d = p.dst[p.entries];
+                    if (!(in >> d) || d < 0 || d >= S.cap) std::exit(2);
+                    p.tok[p.entries++] = d / 8;
+                }
+                p.start[g + 1] = p.entries;
+            }
+        }
+        auto* arena = dalloc<uint8_t>(S.slot * groups);
+        int slot = 0;
+        for (auto& p : plans) {
+            for (int g = 0; g < p.n; ++g, ++slot) {
+                auto* blob = arena + slot * S.slot;
+                ck(cudaMemcpy(blob, S.blobs + (slot % S.n_blobs) * S.slot, S.L.bytes, cudaMemcpyDeviceToDevice), "weights");
+                p.ptr[g] = (unsigned long long)blob;
+            }
+        }
+        auto* ds = dalloc<Plan>(40);
+        ck(cudaMemcpy(ds, plans.data(), sizeof(Plan) * 40, cudaMemcpyHostToDevice), "plans");
+        auto* outputs = dalloc<float>(40 * S.out_floats);
+        auto record = [&](int prefetch, int gy) {
+            k::native_grouped_set_gu2(prefetch ? 2 : 1);
+            cudaGraph_t graph;
+            cudaGraphExec_t exec;
+            ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture");
+            for (int l = 0; l < 40; ++l) {
+                auto* p = ds + l;
+                k::native_expert_grouped(S.L, p->ptr, p->start, &p->n, p->dst, p->tok, S.cap, S.cap,
+                                         S.xq, S.scr, outputs + l * S.out_floats, s, gy);
+            }
+            ck(cudaStreamEndCapture(s, &graph), "end");
+            ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+            ck(cudaGraphDestroy(graph), "destroy");
+            return exec;
+        };
+        cudaGraphExec_t variants[] = {record(1, 24), record(0, 24), record(1, 12), record(1, 8)};
+        std::vector<float> times[4];
+        uint64_t hash = 0;
+        for (int variant = 0; variant < 4; ++variant) {
+            ck(cudaMemsetAsync(outputs, 0xff, 40 * S.out_floats * 4, s), "clear");
+            ck(cudaGraphLaunch(variants[variant], s), "verify");
+            ck(cudaStreamSynchronize(s), "verify");
+            std::vector<uint32_t> data(40 * S.out_floats);
+            ck(cudaMemcpy(data.data(), outputs, data.size()*4, cudaMemcpyDeviceToHost), "verify");
+            uint64_t sum = 14695981039346656037ull;
+            for (auto v : data) sum = (sum ^ v) * 1099511628211ull;
+            if (variant && sum != hash) ++g_fail;
+            hash = sum;
+        }
+        for (int i = 0; i < 52; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                const int v = (i % 2 ? 3-j : j) ^ ((i/2) % 4);
+                const float us = launch_us(s, variants[v], e0, e1) * (48.f / 40.f);
+                if (i >= 12) times[v].push_back(us);
+            }
+        }
+        std::printf("plan T %d groups %d hash %016llx us", width, groups, (unsigned long long)hash);
+        for (auto& ts : times) std::printf(" %.4f", median(ts));
+        std::printf("\n");
+        for (auto v : variants) ck(cudaGraphExecDestroy(v), "destroy");
+        cudaFree(outputs);
+        cudaFree(ds);
+        cudaFree(arena);
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+}
+
 // The two variants' launches ALTERNATE (v1-new, new-v1, ...) after a warm-up, and each reports its median: a card
 // under sustained load steps its clock down after a fraction of a second (a gate/up call can slow by over 10%
 // within one run), and whichever variant ran before the step would look faster.
@@ -480,9 +716,16 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
                 "alternating, after %d warm-up pairs - idle GPU assumed\n", kPairs, kWarmPairs);
     // a verify window's shape: 4 tokens x 10 experts, 2560 x 768 IQ3_S / IQ4_XS experts (--bench-gu / --bench-down /
     // --bench-ff for other formats: 18 / 20 / 640 is IQ3_XXS with IQ4_NL down projections)
-    Setup S(bo.gu, bo.down, 2560, bo.ff, bo.t, 10, 32, rng, s);
+    const bool nv = bo.gu == 40 && bo.down == 40 && bo.ff == 512;
+    Setup S(bo.gu, bo.down, nv ? 2048 : 2560, bo.ff, bo.t, nv ? 8 : 10, 32, rng, s);
     std::vector<int> vram(16, 1);
     vram.insert(vram.end(), 12, 2);                                   // 28 groups, 40 entries
+    if (nv && bo.t == 1) {
+        vram.assign(8, 1);
+    } else if (nv) {
+        vram.assign(bo.t * 4, 1);
+        vram.insert(vram.end(), bo.t * 2, 2);
+    }
     if (!bo.sizes.empty()) {
         vram.clear();
         for (const char* q = bo.sizes.c_str(); *q;) { vram.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
@@ -490,7 +733,7 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
     const struct { const char* what; std::vector<int> sizes; int64_t gy; } rows[] = {
         {"no group (the PCIe call at pcie_frac 0)", {}, 4},
         {"1 group of 2 entries (a PCIe call)", {2}, 4},
-        {"28 groups, 40 entries (a VRAM call)", vram, bo.gy},
+        {"VRAM call", vram, bo.gy},
     };
     const bool ab_gu2 = bo.ab == "gu2";
     k::native_expert_set_mode(-1, bo.phase);   // 1: gate/up + SwiGLU only, 2: down only
@@ -514,7 +757,8 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
         }
         ck(cudaGraphExecDestroy(ga), "graph");
         ck(cudaGraphExecDestroy(gb), "graph");
-        std::printf("  %-42s %8.2f / %8.2f us (grid_groups %lld)\n", r.what, median(ta), median(tb), (long long) r.gy);
+        std::printf("  %-42s %8.2f / %8.2f us (%d groups, grid_groups %lld, %.1f GB/s)\n", r.what, median(ta), median(tb),
+                    ng, (long long) r.gy, (double) ng * S.L.bytes / median(tb) * 1e-3);
     }
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
@@ -780,6 +1024,18 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(316);
+    if (!do_glue && !wide) check_short_gu(s);
+    if (do_bench && bo.gu == 40 && bo.down == 40 && bo.ff == 512) {
+        if (bo.t < 1 || bo.t > 8) return 2;
+        for (int t : {1, 2, 3, 4, 5, 8}) check_invariant(40, 2048, 512, t, s, rng);
+        for (int t : {6, 7}) check_invariant(40, 2048, 512, t, s, rng);
+        check_nvfp4_scales(s);
+        if (bo.ab == "plans") bench_plans(s, bo.sizes);
+        else bench(s, rng, bo);
+        std::printf("native_grouped_parity: %d failures\n", g_fail);
+        cudaStreamDestroy(s);
+        return g_fail ? 1 : 0;
+    }
     if (wide > 0) {   // only the wide batch call: its bits against v1 and its timing
         bench_wide(s, rng, wide, wide_type, wide_phase);
         std::printf("native_grouped_parity: %d failures\n", g_fail);
@@ -810,6 +1066,7 @@ int main(int argc, char** argv) {
     check(40, 40, 512, 256, s, rng);                                    // NVFP4: its own pair, with the scale tail
     check(21, 20, 2560, 640, s, rng);                                   // a model's shapes
     check(40, 40, 2560, 640, s, rng);
+    for (int t = 1; t <= 8; ++t) check_invariant(40, 2048, 512, t, s, rng);
     for (const int ty : {40, 46})   // NVFP4's (down) and MXFP8's own order at Inkling's shape
         for (const int t : {1, 3, 64}) check_invariant(ty, 2304, 1152, t, s, rng);
     check(21, 23, 2560, 768, s, rng);
