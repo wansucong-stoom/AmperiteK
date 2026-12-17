@@ -2,7 +2,7 @@
 // lanes.
 //
 // Included by nvfp4_avx2.cpp (BASALT_NVFP4_VNNI_INT8 0, BASALT_NVFP4_VNNI 0: `vpsignb` + `vpmaddubsw` + `vpmaddwd`),
-// nvfp4_avx2_dpbusd.cpp (BASALT_NVFP4_VNNI 1: the same products and four-wise sums by AVX-VNNI `vpdpbusd`) and
+// nvfp4_avx2_dpbusd.cpp (BASALT_NVFP4_VNNI 1: biased weight bytes with a per-activation correction) and
 // nvfp4_avx2_vnni.cpp (BASALT_NVFP4_VNNI_INT8 1: AVX-VNNI-INT8 `vpdpbssd` directly on the signed bytes), which name
 // the exported functions through BASALT_NVFP4_EXPORT.
 //
@@ -34,15 +34,27 @@ constexpr int kMaxT = 8;
 // Signed byte dots need no separate sign and magnitude vectors: share a third token's activations across gate/up.
 constexpr int kFusedGuTokens = BASALT_NVFP4_VNNI_INT8 ? 3 : 2;
 
-// Pre-unpacked Q8_0 activation pair for one NVFP4 block (64 weights = 2 Q8_0 blocks): sub-blocks (0, 2) in ya,
-// sub-blocks (1, 3) in yb, and Q8_0 scales (d0 on lanes 0..3, d1 on lanes 4..7) in d.
+// Two Q8_0 blocks per NVFP4 block. The biased dot pairs the low and high nibbles separately;
+// the other dots pair sub-blocks (0, 2) and (1, 3). Both use d0 on lanes 0..3 and d1 on 4..7.
 struct alignas(32) TokBlk {
     __m256i ya, yb;
     __m256 d;
+#if BASALT_NVFP4_VNNI
+    __m256i ca, cb;
+#endif
 };
 
+// Keep the same per-thread scratch budget for every dot. Wider prepared blocks
+// tile the tokens rather than allocating a larger buffer.
+constexpr int kTokCapacity = kMaxT * (kMaxN / QK_NVFP4) * (3 * 32) / sizeof(TokBlk);
+static_assert(kTokCapacity >= kMaxT / 2 * (kMaxN / QK_NVFP4));
+
+constexpr int token_tile(int n) {
+    return kMaxT * (n / QK_NVFP4) <= kTokCapacity ? kMaxT : kMaxT / 2;
+}
+
 TokBlk* tok_buf() {
-    alignas(32) static thread_local TokBlk buf[kMaxT * kMaxN / 64];
+    alignas(32) static thread_local TokBlk buf[kTokCapacity];
     return buf;
 }
 
@@ -57,33 +69,55 @@ inline float hsum8(__m256 x) {
     return _mm_cvtss_f32(res);
 }
 
-// One decoded weight block: sub-blocks (0, 2) and (1, 3) and the matching scales.
+// One decoded weight block in the activations' lane order.
 struct Blk {
-#if !BASALT_NVFP4_VNNI_INT8
+#if !BASALT_NVFP4_VNNI_INT8 && !BASALT_NVFP4_VNNI
     __m256i aa, ab;
 #endif
     __m256i wa, wb;
-    __m256 sa, sb;
+    __m256 sa;
+#if !BASALT_NVFP4_VNNI
+    __m256 sb;
+#endif
 };
 
 inline Blk decode(const block_nvfp4* x) {
     const __m128i v128 = _mm_loadu_si128((const __m128i*) kvalues_fp4);
-    const __m256i values = _mm256_inserti128_si256(_mm256_castsi128_si256(v128), v128, 1);
+    const __m256i codes = _mm256_broadcastsi128_si256(v128);
+#if BASALT_NVFP4_VNNI
+    const __m256i values = _mm256_add_epi8(codes, _mm256_set1_epi8(12));
+#else
+    const __m256i values = codes;
+#endif
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i q = _mm256_loadu_si256((const __m256i*) x->qs);
     const __m256i lo = _mm256_and_si256(q, m4b);
     const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
     Blk b;
+#if BASALT_NVFP4_VNNI
+    b.wa = _mm256_shuffle_epi8(values, lo);
+    b.wb = _mm256_shuffle_epi8(values, hi);
+#else
     b.wa = _mm256_shuffle_epi8(values, _mm256_unpacklo_epi64(lo, hi));
     b.wb = _mm256_shuffle_epi8(values, _mm256_unpackhi_epi64(lo, hi));
-#if !BASALT_NVFP4_VNNI_INT8
+#endif
+#if !BASALT_NVFP4_VNNI_INT8 && !BASALT_NVFP4_VNNI
     b.aa = _mm256_sign_epi8(b.wa, b.wa);
     b.ab = _mm256_sign_epi8(b.wb, b.wb);
 #endif
+#if BASALT_NVFP4_VNNI
+    // The half bit pattern gives the scale divided by 128, including subnormals.
+    const __m128i mask = _mm_set1_epi8(127);
+    const __m128i code = _mm_and_si128(_mm_loadu_si32(x->d), mask);
+    const __m128i valid = _mm_andnot_si128(_mm_cmpeq_epi8(code, mask), code);
+    const __m128i order = _mm_setr_epi8(0, -1, 0, -1, 1, -1, 1, -1, 2, -1, 2, -1, 3, -1, 3, -1);
+    b.sa = _mm256_cvtph_ps(_mm_slli_epi16(_mm_shuffle_epi8(valid, order), 7));
+#else
     const float s0 = kLut.v[x->d[0] & 0x7F], s1 = kLut.v[x->d[1] & 0x7F], s2 = kLut.v[x->d[2] & 0x7F],
                 s3 = kLut.v[x->d[3] & 0x7F];
     b.sa = _mm256_setr_ps(s0, s0, s0, s0, s2, s2, s2, s2);
     b.sb = _mm256_setr_ps(s1, s1, s1, s1, s3, s3, s3, s3);
+#endif
     return b;
 }
 
@@ -96,11 +130,64 @@ inline void prep_tokens(const block_q8_0* const* y, int nb, TokBlk* tb) {
             TokBlk& dst = tb[(size_t) ib * NT + t];
             dst.ya = _mm256_permute2x128_si256(y0, y1, 0x20);
             dst.yb = _mm256_permute2x128_si256(y0, y1, 0x31);
+#if BASALT_NVFP4_VNNI
+            const __m256i a = dst.ya, b = dst.yb;
+            dst.ya = _mm256_unpacklo_epi64(a, b);
+            dst.yb = _mm256_unpackhi_epi64(a, b);
+            // Reuse -12 * sum(y) for each four-byte dot against unsigned (w + 12).
+            const __m256i z = _mm256_setzero_si256(), bias = _mm256_set1_epi8(12);
+            dst.ca = _mm256_sub_epi32(z, _mm256_dpbusd_avx_epi32(z, bias, dst.ya));
+            dst.cb = _mm256_sub_epi32(z, _mm256_dpbusd_avx_epi32(z, bias, dst.yb));
+#endif
             dst.d = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(h2f(y[t][2 * ib].d))),
                                          _mm_set1_ps(h2f(y[t][2 * ib + 1].d)), 1);
+#if BASALT_NVFP4_VNNI
+            dst.d = _mm256_mul_ps(dst.d, _mm256_set1_ps(128.f));
+#endif
         }
     }
 }
+
+#if BASALT_NVFP4_VNNI
+// Independent dot chains keep each accumulator live across blocks without an indexed spill slot.
+struct VnniDot {
+    __m256 a = _mm256_setzero_ps(), b = _mm256_setzero_ps();
+
+    BASALT_FORCEINLINE void add(const Blk& w, const TokBlk& y) {
+        const __m256i lo = _mm256_dpbusd_avx_epi32(y.ca, w.wa, y.ya);
+        const __m256i hi = _mm256_dpbusd_avx_epi32(y.cb, w.wb, y.yb);
+        const __m256 d = _mm256_mul_ps(y.d, w.sa);
+        a = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(lo), a);
+        b = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(hi), b);
+    }
+
+    BASALT_FORCEINLINE float sum() const {
+        const __m256 even = _mm256_shuffle_ps(a, b, _MM_SHUFFLE(1, 0, 1, 0));
+        const __m256 odd = _mm256_shuffle_ps(a, b, _MM_SHUFFLE(3, 2, 3, 2));
+        return hsum8(_mm256_add_ps(even, odd));
+    }
+};
+
+template <int NT>
+BASALT_FORCEINLINE void dot_pair(const block_nvfp4* p, const block_nvfp4* q, int nb, const TokBlk* tb, float (*res)[kMaxT]) {
+    static_assert(NT == 1 || NT == 2);
+    // Four accumulators: two rows at width one, one row at width two.
+    for (int r = 0; r < NT; ++r) {
+        const block_nvfp4* row = r == 0 ? p : q;
+        VnniDot a, b;
+        for (int i = 0; i < nb; ++i) {
+            const TokBlk* x = tb + i * NT;
+            const Blk wp = decode(row + i);
+            a.add(wp, x[0]);
+            if constexpr (NT == 1) b.add(decode(q + i), x[0]);
+            else b.add(wp, x[1]);
+        }
+        res[r][0] = a.sum();
+        if constexpr (NT == 1) res[1][0] = b.sum();
+        else res[r][1] = b.sum();
+    }
+}
+#endif
 
 // R rows (each its own block pointer) against NT tokens: res[k][t].
 template <int R, int NT>
@@ -124,22 +211,35 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
                 const __m256i pa = _mm256_dpbssd_epi32(_mm256_setzero_si256(), b[k].wa, ya);
                 const __m256i pb = _mm256_dpbssd_epi32(_mm256_setzero_si256(), b[k].wb, yb);
 #elif BASALT_NVFP4_VNNI
-                // one `vpdpbusd` for the products and the four-wise sums: bitwise `vpmaddubsw` + `vpmaddwd` with ones,
-                // whose int16 pair sums cannot saturate for these operands (|w| <= 12, |y| <= 127) - as in the
-                // AVX-512 kernel's `_mm512_dpbusd_epi32` and iq_avx2_rows.inc's iq_dot4.
-                const __m256i pa = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), b[k].aa, _mm256_sign_epi8(ya, b[k].wa));
-                const __m256i pb = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), b[k].ab, _mm256_sign_epi8(yb, b[k].wb));
+                const __m256i pa = _mm256_dpbusd_avx_epi32(tk[t].ca, b[k].wa, ya);
+                const __m256i pb = _mm256_dpbusd_avx_epi32(tk[t].cb, b[k].wb, yb);
 #else
                 const __m256i pa = _mm256_madd_epi16(_mm256_maddubs_epi16(b[k].aa, _mm256_sign_epi8(ya, b[k].wa)), ones);
                 const __m256i pb = _mm256_madd_epi16(_mm256_maddubs_epi16(b[k].ab, _mm256_sign_epi8(yb, b[k].wb)), ones);
 #endif
-                acc1[k][t] = _mm256_fmadd_ps(_mm256_mul_ps(d, b[k].sa), _mm256_cvtepi32_ps(pa), acc1[k][t]);
-                acc2[k][t] = _mm256_fmadd_ps(_mm256_mul_ps(d, b[k].sb), _mm256_cvtepi32_ps(pb), acc2[k][t]);
+                const __m256 da = _mm256_mul_ps(d, b[k].sa);
+#if BASALT_NVFP4_VNNI
+                const __m256 db = da;
+#else
+                const __m256 db = _mm256_mul_ps(d, b[k].sb);
+#endif
+                acc1[k][t] = _mm256_fmadd_ps(da, _mm256_cvtepi32_ps(pa), acc1[k][t]);
+                acc2[k][t] = _mm256_fmadd_ps(db, _mm256_cvtepi32_ps(pb), acc2[k][t]);
             }
         }
     }
     for (int k = 0; k < R; ++k)
-        for (int t = 0; t < NT; ++t) res[k][t] = hsum8(_mm256_add_ps(acc1[k][t], acc2[k][t]));
+        for (int t = 0; t < NT; ++t) {
+            const __m256 a = acc1[k][t], b = acc2[k][t];
+#if BASALT_NVFP4_VNNI
+            // Undo the lane permutation once per row, before the first cross-lane add.
+            const __m256 even = _mm256_shuffle_ps(a, b, _MM_SHUFFLE(1, 0, 1, 0));
+            const __m256 odd = _mm256_shuffle_ps(a, b, _MM_SHUFFLE(3, 2, 3, 2));
+            res[k][t] = hsum8(_mm256_add_ps(even, odd));
+#else
+            res[k][t] = hsum8(_mm256_add_ps(a, b));
+#endif
+        }
 }
 
 template <int NT>
@@ -155,7 +255,11 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
         const block_nvfp4* w[2] = {(const block_nvfp4*) (blob + (size_t) r * gu_row),
                                    (const block_nvfp4*) (blob + up_off + (size_t) r * gu_row)};
         if constexpr (NT <= kFusedGuTokens) {
+#if BASALT_NVFP4_VNNI
+            dot_pair<NT>(w[0], w[1], nb, tb, res);
+#else
             rows_dot<2, NT>(w, nb, tb, res);
+#endif
         } else {
             rows_dot<1, NT>(&w[0], nb, tb, &res[0]);
             rows_dot<1, NT>(&w[1], nb, tb, &res[1]);
@@ -180,7 +284,11 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
         for (; r + 2 <= r1; r += 2) {
             const block_nvfp4* w[2] = {(const block_nvfp4*) (w0 + (size_t) r * row_bytes),
                                        (const block_nvfp4*) (w0 + (size_t) (r + 1) * row_bytes)};
+#if BASALT_NVFP4_VNNI
+            dot_pair<NT>(w[0], w[1], nb, tb, res);
+#else
             rows_dot<2, NT>(w, nb, tb, res);
+#endif
             for (int t = 0; t < NT; ++t) {
                 out[t][r] = res[0][t] * sd;
                 out[t][r + 1] = res[1][t] * sd;
@@ -199,8 +307,9 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
 void BASALT_NVFP4_EXPORT(nvfp4_256_gu_rows)(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
                                             float su, const SwiGlu& glu, const void* const* act, int nt, float* const* ff,
                                             int r0, int r1) {
-    for (int t0 = 0; t0 < nt; t0 += kMaxT) {
-        const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
+    const int tile = token_tile(n);
+    for (int t0 = 0; t0 < nt; t0 += tile) {
+        const int k = nt - t0 < tile ? nt - t0 : tile;
         const void* const* a = act + t0;
         float* const* o = ff + t0;
         switch (k) {
@@ -218,8 +327,9 @@ void BASALT_NVFP4_EXPORT(nvfp4_256_gu_rows)(const uint8_t* blob, size_t gu_row, 
 
 void BASALT_NVFP4_EXPORT(nvfp4_256_down_rows)(const uint8_t* w, size_t row_bytes, int n, float sd,
                                               const void* const* act, int nt, float* const* out, int r0, int r1) {
-    for (int t0 = 0; t0 < nt; t0 += kMaxT) {
-        const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
+    const int tile = token_tile(n);
+    for (int t0 = 0; t0 < nt; t0 += tile) {
+        const int k = nt - t0 < tile ? nt - t0 : tile;
         const void* const* a = act + t0;
         float* const* o = out + t0;
         switch (k) {

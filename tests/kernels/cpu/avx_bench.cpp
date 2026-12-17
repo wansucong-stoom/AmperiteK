@@ -1,6 +1,6 @@
 // tests/kernels/cpu/avx_bench.cpp - the CPU expert kernels on each instruction set side by side, at the decode geometry.
 //
-//     build/avx_bench [tokens] [threads] [experts] [reps]
+//     build/avx_bench [tokens] [threads] [experts] [reps] [--a3b [pack]]
 //
 // Each line is one kernel on one instruction set: weight bytes read per second with the worker threads each taking
 // a slice of the rows of every expert in a working set far larger than the caches (DRAM-bound), and with one
@@ -8,6 +8,9 @@
 // (the decode CPU tier's path): cold, the pool's idle read of it, and the expert computed after that read.  Calls go straight to each set's kernels, so the CPU can
 // time the set it does not dispatch to.  Weights are random bytes with a valid scale field.
 #include "basalt/ggml/ggml.h"
+#include "basalt/core/model_file.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
@@ -26,6 +29,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <thread>
@@ -35,7 +40,7 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-constexpr int NH = 2560, NFF = 640;
+int NH = 2560, NFF = 640;
 int NT = 4;
 
 struct Op {
@@ -93,6 +98,102 @@ double run_1t(const Op& op, uint8_t* blob, int reps) {
     return (double) op.bytes * reps / s / 1e9;
 }
 
+// Read the whole working set before timing. Each pass uses every expert once, in the same shuffled order.
+int resident_pool(const char* pack, int workers, int count, int reps, const std::vector<std::vector<float>>& xs) {
+    using Clock = std::chrono::steady_clock;
+    basalt::core::ModelFile model;
+    std::string err;
+    std::vector<uint8_t> text;
+    if (!model.open(pack, err) || !model.read("experts.layout", text, err) ||
+        !cpu::expert_layout_load_text(std::string(text.begin(), text.end()), 40, 256, err, NH, NFF)) {
+        std::printf("cannot read expert geometry: %s\n", err.c_str());
+        return 1;
+    }
+    const auto& layout = cpu::expert_layout();
+    if (layout.n_expert != 256) return 1;
+    const auto& fmt = layout.fmt.front();
+    for (int l = 0; l < 40; ++l)
+        if (layout.has_per_expert(l) || layout.gu_type(l, 0) != 40 || layout.d_type(l, 0) != 40 ||
+            layout.up_type(l, 0) != 40 || layout.blob_bytes(l) != fmt.bytes ||
+            layout.layer_offset(l) != l * 256 * fmt.bytes) return 1;
+    const auto range = model.range("experts");
+    const size_t stride = (fmt.bytes + 4095) & ~size_t(4095);
+    const size_t bytes = stride * count;
+    if (range.bytes != 10240 * fmt.bytes || count > 10240 || count % 4 || NT < 2) return 1;
+    if (basalt::platform::process_memory().avail_mib < (bytes >> 20) + 1024) {
+        std::printf("insufficient RAM for resident working set\n");
+        return 1;
+    }
+    std::unique_ptr<void, decltype(&basalt::platform::free_aligned)> arena(
+        basalt::platform::alloc_aligned(bytes, 4096), basalt::platform::free_aligned);
+    if (!arena) return 1;
+    auto* base = (uint8_t*) arena.get();
+    for (int i = 0; i < count; i += 64) {
+        const int n = std::min(count - i, 64);
+        auto* dst = base + i * stride;
+        if (!basalt::core::read_range_at(range, i * fmt.bytes, dst, n * fmt.bytes, err)) {
+            std::printf("expert read failed: %s\n", err.c_str());
+            return 1;
+        }
+        for (int j = n - 1; j > 0; --j) std::memmove(dst + j * stride, dst + j * fmt.bytes, fmt.bytes);
+    }
+    std::vector<int> order(count);
+    std::iota(order.begin(), order.end(), 0);
+    std::mt19937 rng(42);
+    std::shuffle(order.begin(), order.end(), rng);
+    cpu::ExpertPool pool(workers);
+    std::vector<std::vector<uint8_t>> acts(NT, std::vector<uint8_t>(cpu::kNativeActBytes));
+    for (int t = 0; t < NT; ++t) cpu::native_quant_act(fmt, xs[t].data(), acts[t].data());
+    cpu::ExpertJobMulti jobs[4]{};
+    std::vector<float> out(4 * NT * NH + 16);
+    float* y = (float*) (((uintptr_t) out.data() + 63) & ~uintptr_t(63));
+    for (int j = 0; j < 4; ++j) {
+        jobs[j].blob = base + order[j] * stride;
+        jobs[j].nt = NT;
+        for (int t = 0; t < NT; ++t) {
+            jobs[j].nact[t] = acts[t].data();
+            jobs[j].out[t] = y + (j * NT + t) * NH;
+        }
+    }
+    for (int i = 0; i < 32; ++i) pool.run_split_multi_native(fmt, jobs, 4);
+    std::printf("resident arena %zu bytes, stride %zu, %d experts\n", bytes, stride, count);
+    for (int pass = 0; pass < reps; ++pass) {
+        for (int batch : {1, 2, 4}) {
+            std::vector<double> us(count / batch);
+            for (int j = 0; j < batch; ++j) jobs[j].nt = batch == 2 ? NT : 1;
+            uint64_t hash = 14695981039346656037ull;
+            const auto before = basalt::platform::process_memory();
+            for (int i = 0; i < count; i += batch) {
+                for (int j = 0; j < batch; ++j) jobs[j].blob = base + order[i + j] * stride;
+                const auto t0 = Clock::now();
+                pool.run_split_multi_native(fmt, jobs, batch);
+                us[i / batch] = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+                if (pass == 0) {
+                    for (int j = 0; j < batch; ++j)
+                        for (int t = 0; t < jobs[j].nt; ++t)
+                            for (int r = 0; r < NH; ++r) {
+                                const float v = jobs[j].out[t][r];
+                                if (!std::isfinite(v)) return 1;
+                                uint32_t bits;
+                                std::memcpy(&bits, &v, sizeof(bits));
+                                hash = (hash ^ bits) * 1099511628211ull;
+                            }
+                }
+            }
+            const auto after = basalt::platform::process_memory();
+            std::sort(us.begin(), us.end());
+            const double mean = std::accumulate(us.begin(), us.end(), 0.0) / us.size();
+            std::printf("pass %d jobs %d T %d median %.2f p95 %.2f mean %.2f us %.2f GB/s RSS %llu/%llu MiB faults %llu",
+                        pass, batch, jobs[0].nt, us[us.size()/2], us[us.size()*95/100], mean,
+                        batch * fmt.bytes / (mean * 1e3), before.rss_mib, after.rss_mib, after.faults - before.faults);
+            if (!pass) std::printf(" hash %016llx", (unsigned long long) hash);
+            std::printf("\n");
+            if (std::min(before.rss_mib, after.rss_mib) < (bytes >> 20)) return 1;
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -101,6 +202,9 @@ int main(int argc, char** argv) {
     const int threads = argc > 2 ? std::atoi(argv[2]) : 14;
     const int E = argc > 3 ? std::atoi(argv[3]) : 96;
     const int reps = argc > 4 ? std::atoi(argv[4]) : 3;
+    const bool a3b = argc > 5 && std::strcmp(argv[5], "--a3b") == 0;
+    if (NT < 1 || NT > 8 || threads <= 0 || E <= 0 || reps <= 0) return 1;
+    if (a3b) { NH = 2048; NFF = 512; }
     std::printf("avx_bench: %s, %d tokens, %d threads, %d experts per pass, %d passes (weight bytes read / s)\n",
                 cpu::cpu_name().c_str(), NT, threads, E, reps);
 
@@ -127,6 +231,7 @@ int main(int argc, char** argv) {
         cpu::act_quant_q8_1_avx2(hs[t].data(), NFF, h_1[t]);
         pk[t] = a_k[t].data(); p0[t] = a_0[t].data(); ph0[t] = h_0[t].data(); ph1[t] = &h_1[t];
     }
+    if (a3b && argc > 6) return resident_pool(argv[6], threads, E, reps, xs);
     std::vector<std::vector<float>> ffv(NT, std::vector<float>(NFF)), outv(NT, std::vector<float>(NH));
     // per-thread outputs: each thread writes its own rows, so sharing the arrays is safe
     float* ff[8]; float* out[8];
@@ -198,7 +303,7 @@ int main(int argc, char** argv) {
         std::printf("no AVX-512 on this CPU: its rows are left out\n");
     }
 
-    {   // activation quantizers, one token: us per call
+    if (!a3b) {   // activation quantizers, one token: us per call
         auto time_us = [&](const std::function<void()>& f) {
             for (int i = 0; i < 2000; ++i) f();
             const auto t0 = std::chrono::steady_clock::now();
@@ -224,6 +329,7 @@ int main(int argc, char** argv) {
 
     std::vector<uint8_t> proto;
     for (const Op& op : ops) {
+        if (a3b && std::strncmp(op.name, "NVFP4", 5) != 0) continue;
         int type = 0;
         const std::string n = op.name;
         size_t blk = 0;
@@ -290,10 +396,10 @@ int main(int argc, char** argv) {
             r.sink.fetch_add(x);
             r.done.fetch_add(1);
         };
-        cpu::ExpertPool pool((std::max)(1, (int) cpu::physical_cores(true).size()));
+        cpu::ExpertPool pool(a3b ? threads : (std::max)(1, (int) cpu::physical_cores(true).size()));
         std::vector<double> cold, readus, warm;
         int pick = 0;
-        for (int it = 0; it < 40; ++it) {
+        for (int it = 0; it < (a3b ? 240 : 40); ++it) {
             job.blob = base + stride * (size_t) (pick++ % NB);
             auto t0 = std::chrono::steady_clock::now();
             pool.run_split_multi_native(f, &job, 1);
@@ -312,6 +418,7 @@ int main(int argc, char** argv) {
         std::printf("NVFP4 expert via the pool (%d workers + host, %.2f MB): cold %.1f us (%.1f GB/s)   idle read %.1f us   "
                     "after the read %.1f us\n", pool.workers(), f.bytes / 1e6, med(cold), f.bytes / (med(cold) * 1e3),
                     med(readus), med(warm));
+        if (a3b) return 0;
         // the same cold expert at each active worker count
         std::vector<int> cs;
         for (int k = 1; k < pool.workers(); k *= 2) cs.push_back(k);

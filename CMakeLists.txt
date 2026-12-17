@@ -2867,7 +2867,7 @@ if(BUILD_TESTING)
   # the CPU expert kernels on each instruction set side by side (timing; the parity checks are native_expert_parity)
   if(BASALT_BUILD_BENCH)
     add_executable(avx_bench tests/kernels/cpu/avx_bench.cpp)
-    target_link_libraries(avx_bench PRIVATE kernels_cpu)
+    target_link_libraries(avx_bench PRIVATE kernels_cpu model_file)
   endif()
 
   # needs the AVX-512 VNNI and VBMI instruction sets, which not every host has

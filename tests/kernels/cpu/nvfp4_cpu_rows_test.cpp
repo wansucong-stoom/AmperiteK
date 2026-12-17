@@ -306,7 +306,12 @@ int main() {
         bad += check(2304, 40, false, false, m);
         // Qwen4-35B-A3B's gate/up is 512 rows of 2048 values; its down rows take 512 values.
         bad += check(2048, 512, true, false, m);
+        bad += check(512, 2048, false, false, m);
         bad += check(512, 130, false, false, m);
+        if (m == Mode::Avx2Dpbusd) {
+            bad += check(16384, 7, true, false, m);
+            bad += check(16384, 7, false, false, m);
+        }
         bad += check_extremes(m);
     }
     bad += check_native_softcap(GGML_TYPE_Q8_0);

@@ -1,9 +1,7 @@
-// src/kernels/cpu/nvfp4_avx2_dpbusd.cpp - nvfp4_avx2_rows.inc built for AVX-VNNI: the same rows, with the products of
-// the unsigned |weight| bytes and the signed activations summed into int32 by `vpdpbusd` in place of the `vpmaddubsw`
-// and `vpmaddwd` that compute exactly those four-wise sums.  Only called behind cpu_avxvnni_ok() on a CPU without
-// AVX-VNNI-INT8 (which takes the one-instruction `vpdpbssd` build instead).
+// Unsigned biased weights against signed activations, with the correction in the initial int32 accumulator.
 
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
