@@ -53,6 +53,11 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .brand { display: flex; align-items: center; gap: 11px; flex: none; }
 .brand img { width: 28px; height: 28px; display: block; }
 .wordmark { font: 700 22px/1 var(--font-sans); letter-spacing: -.035em; }
+.wordmark span { color: var(--accent); }
+.top .variant { flex: none; padding: 3px 6px; border-radius: 4px; font: 500 11px/1.2 var(--font-mono); color: #b5c1cb; background: #222b33; }
+.top .variant[data-kind="LoRA"] { color: #ffab80; background: #42251b; }
+.top .variant[data-kind="Merged"] { color: #a9d6bc; background: #1b332c; }
+.top .dd:first-of-type .pp { width: min(432px, 65vw); }
 .top .sep { width: 1px; height: 20px; background: var(--line); flex: none; }
 .top .nav { display: flex; gap: 20px; align-items: center; flex: none; }
 .top .nav a { font: 500 14px/1 var(--font-sans); color: var(--fg-3); padding: 8px 0; }
@@ -516,7 +521,7 @@ a.tot { color: inherit; text-decoration: none; }
   .top .sep { display: none; }
   .top .dd { position: static; }
   .top { position: relative; }
-  .pp, .pp.r { left: 12px; right: 12px; width: auto; max-width: none; }
+  .pp, .pp.r, .top .dd:first-of-type .pp { left: 12px; right: 12px; width: auto; max-width: none; }
   .wordmark { font-size: 20px; }
   .hero { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; gap: 36px; padding: 28px 0 30px; }
   .col.dec, .col.pc, .col.exp { grid-row: auto; grid-column: auto; display: flex; flex-direction: column; margin-top: 0; }

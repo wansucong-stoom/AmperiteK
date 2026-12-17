@@ -166,6 +166,12 @@ const BTBar = (function () {
   }
 
   /* ---- markup ---- */
+  const brand = `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Amperite<span>K</span></span></a><span class="sep"></span>`;
+  function variant(m) {
+    if (!m) return "";
+    const label = m.lora_head ? "LoRA" : m.variant === "merged" ? "Merged" : m.variant === "base" ? "Base" : "";
+    return label ? `<span class="variant" data-kind="${label}">${label}</span>` : "";
+  }
   const pp = (cls, body, label) => `<div class="pp${cls}" role="menu" aria-label="${esc(label)}">${body}</div>`;
   function modelPop(v) {
     if (!v.models.length) return "";
@@ -173,8 +179,8 @@ const BTBar = (function () {
       const st = m.status.value, go = st === "unloaded" || (st === "failed" && !m.status.error) || (st === "loaded" && !!m.asleep);
       const on = m.id === v.name && st === "loaded" && !m.asleep, ctx = m.context_length ? t("topbar.ctx", { n: kt(m.context_length) }) : "";
       return `<button type="button" class="mi two${on ? " ld" : ""}" role="menuitemradio" aria-checked="${on}" data-k="m:${esc(m.id)}" data-model="${esc(m.id)}"`
-        + `${go && !v.busy ? "" : " disabled"}${m.status.error ? ` title="${esc(m.status.error)}"` : ""}><span class="tx"><span>${esc(m.id)}</span>`
-        + `<small>${esc([ctx, rowWord(m)].filter(Boolean).join(" · "))}</small></span>${on ? ICO.check : ""}</button>`;
+        + `${go && !v.busy ? "" : " disabled"}${m.status.error ? ` title="${esc(m.status.error)}"` : ""}>${variant(m)}<span class="tx"><span>${esc(m.id)}</span>`
+        + `<small>${esc([m.lora_head, ctx, rowWord(m)].filter(Boolean).join(" · "))}</small></span>${on ? ICO.check : ""}</button>`;
     }).join("");
     return pp("", rows, t("topbar.models"));
   }
@@ -199,16 +205,16 @@ const BTBar = (function () {
       + `<button type="button" class="mi" data-k="s:bench" data-act="bench"><span class="tx">${esc(t("topbar.bench"))}</span></button>`, t("topbar.share"));
   }
   function markup() {
-    if (locked && !M) return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a><span class="sep"></span><span class="locked">${esc(t("ui.locked"))}</span>`;
+    if (locked && !M) return brand + `<span class="locked">${esc(t("ui.locked"))}</span>`;
     const v = view();
     if (v.name) lastName = v.name;
     const nm = v.name || (v.off ? lastName : "");
-    const name = nm ? `<span class="mn${v.off ? " off" : ""}">${esc(nm)}</span>` : v.off ? "" : `<span class="mn off">${esc(t("topbar.selectModel"))}</span>`;
+    const name = nm ? `${variant(v.models.find(m => m.id === nm))}<span class="mn${v.off ? " off" : ""}">${esc(nm)}</span>` : v.off ? "" : `<span class="mn off">${esc(t("topbar.selectModel"))}</span>`;
     const word = v.word ? `<span class="stx" data-s="${v.s}">${nm || !v.off ? "· " : ""}${esc(v.word)}</span>` : "";
     const modelBtn = `<button type="button" class="t caret" data-k="model" data-dd="model" aria-haspopup="menu" aria-expanded="${open === "model"}"${v.off || !v.models.length ? " disabled" : ""}${v.tip ? ` title="${esc(v.tip)}"` : ""}>${name}${word}</button>`;
     const n = !v.off && v.count > 0 ? `<span class="cnt">${v.count}</span>` : "";
     const cur = p => p === page ? ' aria-current="page"' : "";
-    return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a><span class="sep"></span>`
+    return brand
       + `<div class="dd"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="grow"></span>`
       + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a>`
       + `<button type="button" class="chatnav" data-act="chat" aria-expanded="${typeof BTChat !== "undefined" && !!BTChat && BTChat.isOpen()}" aria-controls="chat">${esc(t("topbar.chat"))}</button></nav>`
