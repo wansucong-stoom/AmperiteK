@@ -76,15 +76,16 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
         for (int i = 1; i < REG; ++i) {
             if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
         }
+        // A signed monotone key preserves both the nonnegative probabilities and the two negative sentinels.
+        const int bits = __float_as_int(best);
+        const int key = bits ^ ((bits >> 31) & 0x7fffffff);
+        const int winner = __reduce_max_sync(0xffffffffu, key);
+        expert = __reduce_min_sync(0xffffffffu, key == winner ? expert : 32 * REG);
+        best = __int_as_float(winner ^ ((winner >> 31) & 0x7fffffff));
 #pragma unroll
-        for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
-            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
-        }
+        for (int i = 0; i < REG; ++i)
+            if (expert == lane + i * 32) values[i] = -INFINITY;
         if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
-            ids[rank] = expert;
             // Deliberately accumulate by WINNING EXPERT lane, not output rank.
             // Multiple selected experts in one lane add in selection order.
             selected_sum += best;
@@ -93,7 +94,10 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
     }
     selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
     const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane < KT) weights[lane] = NORM ? selected * inverse_selected_sum : selected;   // !NORM: the softmax probabilities as they are
+    if (lane < KT) {
+        ids[lane] = mine;
+        weights[lane] = NORM ? selected * inverse_selected_sum : selected;
+    }
     return mine;
 }
 template <int REG, int KT, bool NORM>

@@ -11,8 +11,19 @@ void dec_moe_route(const DmRouteArgs& a, void* stream) {
         std::exit(1);
     }
     const dim3 grid((unsigned) dec_moe_route_blocks(a.n_tok, a.n_embd));
-    dm_route_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+    const bool one = a.k == 8 && a.n_tok <= 4 && a.res1 == nullptr && a.n_x == 0 && !a.kinds;
+    if (one && a.mode == 1) dm_route_kernel<1><<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+    else if (one && a.mode == 2) dm_route_kernel<2><<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+    else dm_route_kernel<0><<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
     check("dec_moe_route");
+}
+
+void dec_moe_publish_cpu(const DmRouteArgs& a, void* stream) {
+    if (a.mode != 2 || a.k != 8 || a.n_embd != 2048 || a.n_tok < 1 || a.n_tok > 8 ||
+        a.kinds || a.res1 || a.n_x || a.xh || a.stage_src) return dec_moe_route(a, stream);
+    const int blocks = dec_moe_route_blocks(a.n_tok, a.n_embd);
+    dm_route_kernel<3><<<blocks, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+    check("dec_moe_publish_cpu");
 }
 
 void dec_moe_stage(const DmRouteArgs& a, uint8_t* staging, int64_t stride, int64_t blob_bytes, int blocks, void* stream) {

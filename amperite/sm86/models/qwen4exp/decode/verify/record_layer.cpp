@@ -390,7 +390,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             rp.mode = 2; rp.xq_pub = v_.dm_->xq_pub; rp.kinds = glue_on;
             {
                 PdlScope pp(false);
-                dec_moe_route(rp, v_.ring_hi_);
+                if (!v_.batch_rec_ && NE == 256 && v_.dm_->tags) dec_moe_publish_cpu(rp, v_.ring_hi_);
+                else dec_moe_route(rp, v_.ring_hi_);
             }
             cudaEventRecord(v_.ev_ring_join_, v_.ring_hi_);
             ra.mode = 1;

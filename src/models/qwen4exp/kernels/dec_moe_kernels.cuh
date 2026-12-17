@@ -4,15 +4,81 @@
 namespace basalt::kernels {
 namespace {
 
-// Block 0 plans CUDA0's groups and publishes the ring's header; the other blocks quantize the FFN input (256 values
-// each) into the device q8_1 rows and, for the tiers that need them, into mapped memory.  The last block to finish
-// rings both doorbells.  Mode 1 keeps only the plan and the device rows, mode 2 only the ring (DmRouteArgs::mode).
-__global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
+// A split route with no peers and at most a warp of entries. A repeat within a
+// token stays on the CPU; later tokens join the first resident entry's group.
+template<bool Plan>
+__device__ __forceinline__ int dm_route_warp(const DmRouteArgs& a, int tid) {
+    if (Plan && blockIdx.x != 0) return 0;
+    __shared__ int misses;
+    if (tid < 32) {
+        constexpr unsigned all = 0xffffffffu;
+        const int n = a.n_tok * 8;
+        const int id = tid < n ? a.ids[tid] : -1;
+        const int slot = (unsigned) id < (unsigned) a.n_expert ? a.res0[id] : -1;
+        const unsigned match = __match_any_sync(all, id);
+        const unsigned lower = (1u << tid) - 1u;
+        const bool live = slot >= 0 && !(match & lower & (0xffu << (tid & ~7)));
+        const unsigned resident = __ballot_sync(all, live);
+        const int ne = __popc(resident);
+        if constexpr (Plan) {
+            const unsigned group = match & resident;
+            const int first = __ffs(group) - 1;
+            const bool lead = tid == first;
+            const unsigned leaders = __ballot_sync(all, lead);
+            int end = lead ? __popc(group) : 0;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const int prev = __shfl_up_sync(all, end, d);
+                if (tid >= d) end += prev;
+            }
+            const int begin = __shfl_sync(all, end, max(first, 0)) - __popc(group);
+            DmPlan* p = a.plan;
+            if (tid < n) p->kind[tid] = live ? 0 : -1;
+            if (lead) {
+                const int g = __popc(leaders & lower);
+                p->start[g] = begin;
+                p->ptr[g] = (unsigned long long) (a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot]
+                                                                             : (size_t) slot * (size_t) a.blob));
+            }
+            if (live) {
+                const int at = begin + __popc(group & lower);
+                p->dst[at] = tid;
+                p->tok[at] = tid / 8;
+            }
+            if (tid == 0) {
+                const int ng = __popc(leaders);
+                p->start[ng] = ne;
+                p->counts[0] = ng;
+                p->counts[1] = ne;
+                p->counts[2] = 0;
+                p->counts[3] = n - ne;
+            }
+        } else if (blockIdx.x == 0) {
+            DmRing* r = a.ring_m;
+            if (tid < n) {
+                r->ids[tid] = id;
+                r->kind[tid] = live ? 0 : -1;
+            }
+            if (tid == 0) {
+                r->n_tok = a.n_tok;
+                r->layer = a.layer;
+                r->n_vram = ne;
+                r->n_peer = 0;
+                r->n_cpu = n - ne;
+            }
+        } else if (tid == 0) misses = n - ne;
+    }
+    if (Plan || blockIdx.x == 0) return 0;
+    __syncthreads();
+    return misses;
+}
+
+__device__ __forceinline__ void dm_route_general(const DmRouteArgs& a, int tid, int32_t& ncpu, int32_t& npeer,
+                                                  int32_t& npeers, int32_t* s_nx) {
     __shared__ int32_t s_ids[kDmCap], s_kind[kDmCap], s_first[kDmCap], s_cnt[kDmCap], s_gstart[kDmCap];
     __shared__ int32_t s_gidx[kDmCap], s_pos[kDmCap];
-    __shared__ int32_t s_ncpu, s_npeer, s_ng, s_ne, s_nx[kDmMaxX];
-    const int tid = threadIdx.x, n = a.n_tok * a.k;
-    pdl_wait();   // DEC_PDL2: launched during the router's tail
+    __shared__ int32_t s_ncpu, s_npeer, s_ng, s_ne;
+    const int n = a.n_tok * a.k;
     if (tid == 0) { s_ncpu = 0; s_npeer = 0; }
     if (tid < kDmMaxX) s_nx[tid] = 0;
     if (tid < n) s_ids[tid] = a.ids[tid];
@@ -48,7 +114,8 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         else if (s_kind[tid] >= 3) atomicAdd(&s_nx[s_kind[tid] - 3], 1);
     }
     __syncthreads();
-    int npeers = s_npeer;   // every peer's entries
+    ncpu = s_ncpu;
+    npeer = npeers = s_npeer;
     for (int q = 0; q < a.n_x; ++q) npeers += s_nx[q];
     const bool plan = a.mode != 2, pub = a.mode != 1;
     if (blockIdx.x == 0 && !plan) {   // the ring's header only
@@ -110,14 +177,50 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
             __syncthreads();   // s_ne is final
             dm_xring_headers(a, s_ids, s_kind, n, tid, s_nx, s_ne, s_ncpu);
         }
-    } else {
+    }
+}
+
+// Each data block covers part of one token. The CPU consumes its FP32 row
+// only for non-dropped misses. The warm predictor still needs all q8_1 rows.
+__device__ __forceinline__ int dm_cpu_row(const DmRouteArgs& a, int tid) {
+    __shared__ int publish;
+    if (tid < 32) {
+        constexpr unsigned all = 0xffffffffu;
+        const int token = (blockIdx.x - 1) / (2048 / kDmThreads);
+        const int id = tid < 8 ? a.ids[8 * token + tid] : -1;
+        const unsigned group = __match_any_sync(all, id);
+        const bool dup = (group & ((1u << tid) - 1)) != 0;
+        const bool cpu = id >= 0 && (id >= a.n_expert || dup || a.res0[id] < 0);
+        const int any = __any_sync(all, cpu);
+        if (!tid) publish = any;
+    }
+    __syncthreads();
+    return publish;
+}
+
+// Block 0 builds the plan or header. The rest quantize the rows; the last
+// block to finish publishes the doorbells. Split 0 handles all route modes.
+template<int Split>
+__global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
+    const int tid = threadIdx.x;
+    const bool plan = Split ? Split == 1 : a.mode != 2, pub = Split ? Split >= 2 : a.mode != 1;
+    __shared__ int32_t s_nx[kDmMaxX];
+    int32_t ncpu = 0, npeer = 0, npeers = 0;
+    pdl_wait();
+    if constexpr (Split == 3) {
+        if (blockIdx.x != 0) ncpu = dm_cpu_row(a, tid);
+        else if (a.n_tok <= 4) dm_route_warp<false>(a, tid);
+        else dm_route_general(a, tid, ncpu, npeer, npeers, s_nx);
+    } else if constexpr (Split != 0) ncpu = dm_route_warp<Split == 1>(a, tid);
+    else dm_route_general(a, tid, ncpu, npeer, npeers, s_nx);
+    if (blockIdx.x != 0) {
         const long long i = (long long) (blockIdx.x - 1) * kDmThreads + tid;
         const long long nv = (long long) a.n_tok * a.n_embd;
         void* xq = plan ? a.xq : a.xq_pub;
         if (i < nv) {   // n_embd is a multiple of 256: whole warps
             const float xi = a.x[i];
             if (plan || ((npeers > 0 || a.rows) && !a.xh)) q8_1_store(xi, (block_q8_1*) xq, i);
-            if (pub && s_ncpu > 0) a.x_m[i] = xi;
+            if (pub && ncpu > 0) a.x_m[i] = xi;
             // the peers' f16 rows: the first eight values of a 16-value group write its pairs (v_j, v_{j+8})
             if (pub && a.xh && (npeers > 0 || a.rows) && (i & 15) < 8)
                 ((uint32_t*) a.xh_m)[(i >> 4) * 8 + (i & 7)] =
@@ -158,9 +261,9 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
             if (a.stats != nullptr) a.stats[0] = dm_clock();
             __threadfence_system();
             // the peer's word: the ring, the tokens and whether it has entries (it fetches nothing otherwise)
-            *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (s_npeer > 0 ? 1u << 28 : 0u) |
+            *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (npeer > 0 ? 1u << 28 : 0u) |
                                                  (a.rows ? 1u << 29 : 0u);
-            dm_xring_doorbells(a, s_nx);
+            if constexpr (Split == 0) dm_xring_doorbells(a, s_nx);
             *(volatile uint32_t*) a.host_seq_m = a.ring;
             __threadfence_system();
         }

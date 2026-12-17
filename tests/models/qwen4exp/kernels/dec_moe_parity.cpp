@@ -6,6 +6,7 @@
 //     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
 //                                                 experts, 256 experts top-8, windows of 1..32 rows; the fused VRAM check
 //                                                 at windows of up to kVerifyDmMaxRows rows, and a two-card window of every width up to them)
+//     build/dec_moe_parity --a3b --route-only [--bench]   (one card, plan and mapped ring on separate streams)
 //     build/dec_moe_parity --a3b-kq [--bench]    (Qwen4-35B-A3B's widths with the K-quant pairs of the Unsloth files, CUDA0's tail only)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
@@ -275,6 +276,287 @@ double time_us(cudaStream_t s, int iters, const std::function<void()>& f) {
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
     return best;
+}
+
+// Capture repeated forks and joins to measure the two streams on the same timeline as decode.
+double route_us(cudaStream_t s, const K::DmRouteArgs& plan, const K::DmRouteArgs& ring, int mode, bool sparse) {
+    const auto publish = sparse ? K::dec_moe_publish_cpu : K::dec_moe_route;
+    cudaStream_t side;
+    cudaEvent_t fork, join;
+    ck(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking), "route stream");
+    ck(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming), "route fork");
+    ck(cudaEventCreateWithFlags(&join, cudaEventDisableTiming), "route join");
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "route capture");
+    constexpr int layers = 40;
+    for (int l = 0; l < layers; ++l) {
+        if (mode == 0) {
+            ck(cudaEventRecord(fork, s), "fork");
+            ck(cudaStreamWaitEvent(side, fork), "fork wait");
+            publish(ring, side);
+        }
+        if (mode == 2) publish(ring, s);
+        else K::dec_moe_route(plan, s);
+        if (mode == 0) {
+            ck(cudaEventRecord(join, side), "join");
+            ck(cudaStreamWaitEvent(s, join), "join wait");
+        }
+    }
+    ck(cudaStreamEndCapture(s, &graph), "end route capture");
+    ck(cudaGraphInstantiateWithFlags(&exec, graph, 0), "route graph");
+    cudaEvent_t start, end;
+    ck(cudaEventCreate(&start), "route start");
+    ck(cudaEventCreate(&end), "route end");
+    constexpr int repeats = 32;
+    double samples[7];
+    for (int i = 0; i < 5; ++i) ck(cudaGraphLaunch(exec, s), "route warmup");
+    for (double& us : samples) {
+        ck(cudaEventRecord(start, s), "route begin");
+        for (int i = 0; i < repeats; ++i) ck(cudaGraphLaunch(exec, s), "route replay");
+        ck(cudaEventRecord(end, s), "route finish");
+        ck(cudaEventSynchronize(end), "route finish wait");
+        float ms = 0;
+        ck(cudaEventElapsedTime(&ms, start, end), "route elapsed");
+        us = 1000 * ms / (layers * repeats);
+    }
+    std::sort(samples, samples + 7);
+    cudaEventDestroy(start);
+    cudaEventDestroy(end);
+    ck(cudaStreamSynchronize(s), "route timing");
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaEventDestroy(fork);
+    cudaEventDestroy(join);
+    cudaStreamDestroy(side);
+    return samples[3];
+}
+
+// Compare the tagged and peer-free waits on the same rows, with and without a late CPU publication.
+void combine_check(cudaStream_t s, bool bench) {
+    constexpr int width = 2048, k = 8, rows = 8;
+    const int span = rows * width * k;
+    std::mt19937 rng(941);
+    std::uniform_real_distribution<float> rand(-1.f, 1.f);
+    std::vector<float> v(span), host(span), shared(rows * width), weights(rows * k), gate(rows);
+    for (auto* buf : {&v, &host, &shared, &weights, &gate}) for (float& x : *buf) x = rand(rng);
+    auto put = [](auto* dst, const auto& data) {
+        ck(cudaMemcpy(dst, data.data(), data.size() * sizeof(data[0]), cudaMemcpyHostToDevice), "combine upload");
+    };
+    auto* parts = dmal<float>(span); put(parts, v);
+    auto* cpu = hmap<float>(span);
+    auto* w = dmal<float>(weights.size()); put(w, weights);
+    auto* sh = dmal<float>(shared.size()); put(sh, shared);
+    auto* gt = dmal<float>(rows); put(gt, gate);
+    auto* dp = dmal<K::DmPlan>(1);
+    auto* out = dmal<float>(rows * width);
+    auto* flags = hmap<unsigned>(64);
+    auto* seen = dmal<unsigned>(1);
+    unsigned ring = 0;
+    for (int t = 1; t <= rows; ++t) {
+        uint64_t hash = 14695981039346656037ull;
+        double ma = 0, mr = 0;
+        size_t errors = 0;
+        for (int trial = 0; trial < 12; ++trial) {
+            K::DmPlan p{};
+            for (int j = 0; j < t * k; ++j) {
+                p.kind[j] = trial == 0 ? 0 : trial == 1 || (trial > 2 && rng() % 5 == 0) ? -1 : j & 1;
+                p.counts[3] += p.kind[j] < 0;
+            }
+            // The nonblocking consumer must be ordered after the upload of this trial's plan.
+            ck(cudaMemcpyAsync(dp, &p, sizeof(p), cudaMemcpyHostToDevice, s), "combine plan");
+            const bool use_sh = trial % 3 != 1, use_gt = trial % 3 == 0;
+            auto launch = [&](bool local, unsigned r) {
+                K::dec_moe_combine(parts, local ? nullptr : cpu, cpu, dp, w, use_sh ? sh : nullptr, out, width, k, t,
+                                   nullptr, nullptr, r, s, false, flags, flags + 32, seen, use_gt ? gt : nullptr);
+            };
+            auto publish = [&](unsigned r) {
+                std::memcpy(cpu, host.data(), t * k * width * 4);
+                _mm_sfence();
+                *reinterpret_cast<volatile unsigned*>(flags + 32) = r;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            };
+            publish(++ring);
+            launch(false, ring);
+            ck(cudaStreamSynchronize(s), "combine tagged");
+            const auto ref = down(out, t * width);
+            ++ring;
+            const bool late = p.counts[3] && trial < 6;
+            if (!late) publish(ring);
+            else { std::memset(cpu, 0, t * k * width * 4); _mm_sfence(); }
+            launch(true, ring);
+            if (late) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                publish(ring);
+            }
+            ck(cudaStreamSynchronize(s), "combine local");
+            const auto got = down(out, t * width);
+            const auto stamp = down(seen, 1)[0];
+            size_t different = 0, invalid = 0;
+            for (int i = 0; i < t * width; ++i) {
+                const int tok = i / width, col = i % width;
+                double sum = 0;
+                for (int j = tok * k; j < (tok + 1) * k; ++j)
+                    sum += (double) weights[j] * (p.kind[j] < 0 ? host : v)[j * width + col];
+                if (use_sh) sum += (double) shared[i] * (use_gt ? gate[tok] : 1.f);
+                const double err = std::abs(got[i] - sum);
+                ma = std::max(ma, err);
+                mr = std::max(mr, err / std::max(1.e-12, std::abs(sum)));
+                different += std::memcmp(&got[i], &ref[i], 4) != 0;
+                invalid += !std::isfinite(got[i]) || err > 2.e-6;
+                uint32_t bits;
+                std::memcpy(&bits, &got[i], 4);
+                hash = (hash ^ bits) * 1099511628211ull;
+            }
+            errors += different + invalid + (stamp != ring);
+            if (different || invalid || stamp != ring)
+                std::printf("T=%d trial=%d late=%d mismatch=%zu invalid=%zu seen=%u ring=%u\n",
+                            t, trial, (int) late, different, invalid, stamp, ring);
+            if (bench && (trial == 0 || trial == 1 || trial == 9)) {
+                auto cost = [&](bool local) {
+                    cudaGraph_t g;
+                    cudaGraphExec_t e;
+                    ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "combine capture");
+                    for (unsigned r = 1; r <= 40; ++r) launch(local, r);
+                    ck(cudaStreamEndCapture(s, &g), "end combine capture");
+                    ck(cudaGraphInstantiateWithFlags(&e, g, 0), "instantiate combine");
+                    const double us = time_us(s, 20, [&] { ck(cudaGraphLaunch(e, s), "combine replay"); }) / 40;
+                    cudaGraphExecDestroy(e); cudaGraphDestroy(g);
+                    return us;
+                };
+                publish(ring += 40);
+                const double a = cost(false), b = cost(true), c = cost(true), d = cost(false);
+                std::printf("combine T=%d CPU=%d/%d tagged/local/local/tagged %.3f %.3f %.3f %.3f us mapped %.2f GB/s\n",
+                            t, p.counts[3], t * k, a, b, c, d, 2.0 * p.counts[3] * width * 4 / (1000 * (b + c)));
+            }
+        }
+        std::printf("combine T=%d hash %016llx errors %zu vs double max abs %.3e rel %.3e\n",
+                    t, (unsigned long long) hash, errors, ma, mr);
+        if (errors) ++g_fail;
+    }
+    cudaFree(parts); cudaFree(w); cudaFree(sh); cudaFree(gt); cudaFree(dp); cudaFree(out); cudaFree(seen);
+    cudaFreeHost(flags); cudaFreeHost(cpu);
+}
+
+// Validate the ordered plan, mapped rows and doorbells against both the combined route and a host scan.
+void split_route_check(K::DmRouteArgs a, const std::vector<float>& x, const void* q, cudaStream_t s, bool bench) {
+    std::mt19937 rng(151);
+    const auto qref = down((const uint8_t*) q, 8 * H / 32 * 36);
+    auto* ids = dmal<int32_t>(8 * KK);
+    auto* slots = dmal<int32_t>(NE);
+    auto* offsets = dmal<unsigned long long>(NE);
+    auto* pub = dmal<uint8_t>(qref.size());
+    std::vector<unsigned long long> off(NE);
+    for (int i = 0; i < NE; ++i) off[i] = ((i * 13) % 48) * a.blob;
+    ck(cudaMemcpyAsync(offsets, off.data(), NE * 8, cudaMemcpyHostToDevice, s), "route offsets");
+    a.ids = ids; a.res0 = slots;
+    for (int t = 1; t <= 8; ++t) {
+        const int n = t * KK;
+        const size_t xb = t * H * sizeof(float), qb = t * H / 32 * 36;
+        a.n_tok = t;
+        size_t bad = 0;
+        uint64_t hash = 14695981039346656037ull;
+        auto mix = [&](const void* p, size_t bytes) {
+            for (size_t i = 0; i < bytes; ++i) hash = (hash ^ ((const uint8_t*) p)[i]) * 1099511628211ull;
+        };
+        for (int trial = 0; trial < 64; ++trial) {
+            std::vector<int32_t> res(NE), pick(n), kind(n, -1), order;
+            for (int i = 0; i < NE; ++i) res[i] = trial == 0 || (trial > 1 && rng() % 4) ? i % 48 : -1;
+            for (int i = 0; i < n; ++i) {
+                const int base = i / KK * KK;
+                int id = (int) (rng() % 48);
+                if (trial == 0) id = i % 48;
+                else if (trial == 1 || trial == 63) id = (i * 7 + i / KK) % 48;
+                else if (trial == 2) id = i % KK;
+                else if (trial == 3) id = 7;
+                else if (i % 9 == 0) id = 7;
+                else if (i % 13 == 0) id = trial & 1 ? -1 : (int) NE;
+                pick[i] = id;
+                if (id < 0 || id >= NE || res[id] < 0 ||
+                    std::find(pick.begin() + base, pick.begin() + i, id) != pick.begin() + i) continue;
+                kind[i] = 0;
+                if (std::find(order.begin(), order.end(), id) == order.end()) order.push_back(id);
+            }
+            const int nc = (int) std::count(kind.begin(), kind.end(), -1);
+            ck(cudaMemcpyAsync(slots, res.data(), NE * 4, cudaMemcpyHostToDevice, s), "route slots");
+            ck(cudaMemcpyAsync(ids, pick.data(), n * 4, cudaMemcpyHostToDevice, s), "route picks");
+            a.rows = trial % 3 != 2;
+            a.slot_off = trial & 1 ? offsets : nullptr;
+            a.ring = trial + 1;
+            K::dec_moe_route(a, s);
+            ck(cudaStreamSynchronize(s), "reference route");
+            const auto ref = down(a.plan, 1)[0];
+            const auto header = *a.ring_m;
+            *a.ring_m = K::DmRing{};
+            *a.host_seq_m = *a.peer_seq_m = 0;
+            std::memset(a.x_m, 0xa5, xb);
+            std::memset(a.xq_m, 0, qb);
+            ck(cudaMemsetAsync(a.plan, 0xee, sizeof(K::DmPlan), s), "clear route");
+            ck(cudaMemsetAsync(a.xq, 0xee, qb, s), "clear q8");
+            K::DmRouteArgs p = a, r = a;
+            p.mode = 1; r.mode = 2; r.xq_pub = pub;
+            K::dec_moe_route(p, s);
+            K::dec_moe_publish_cpu(r, s);
+            ck(cudaStreamSynchronize(s), "split route");
+            const auto got = down(a.plan, 1)[0];
+            const auto q8 = down((const uint8_t*) a.xq, qb);
+            const int ng = (int) order.size();
+            bad += std::memcmp(ref.counts, got.counts, sizeof got.counts) != 0 ||
+                   got.counts[0] != ng || got.counts[1] != n - nc || got.counts[2] || got.counts[3] != nc;
+            bad += std::memcmp(header.ids, a.ring_m->ids, n * 4) != 0 || std::memcmp(header.kind, a.ring_m->kind, n * 4) != 0 ||
+                   std::memcmp(&header, a.ring_m, 5 * 4) != 0 || std::memcmp(got.kind, kind.data(), n * 4) != 0;
+            bad += header.n_tok != t || header.layer != a.layer || header.n_cpu != nc || header.n_peer || header.n_vram != n - nc ||
+                   std::memcmp(header.ids, pick.data(), n * 4) != 0 || std::memcmp(header.kind, kind.data(), n * 4) != 0;
+            bad += *a.host_seq_m != a.ring || *a.peer_seq_m != (a.ring | (unsigned) t << 16 | (unsigned) a.rows << 29);
+            size_t copied = 0;
+            for (int row = 0; row < t; ++row) {
+                bool need = false;
+                for (int i = row * KK; i < (row + 1) * KK; ++i) need |= kind[i] < 0 && pick[i] >= 0;
+                const auto* y = (const uint8_t*) (a.x_m + row * H);
+                if (need) {
+                    copied += H * 4;
+                    bad += std::memcmp(x.data() + row * H, y, H * 4) != 0;
+                } else bad += std::any_of(y, y + H * 4, [](uint8_t v) { return v != 0xa5; });
+            }
+            bad += std::memcmp(q8.data(), qref.data(), qb) != 0 ||
+                   (a.rows ? std::memcmp(qref.data(), a.xq_m, qb) != 0 :
+                    std::any_of((uint8_t*) a.xq_m, (uint8_t*) a.xq_m + qb, [](uint8_t v) { return v != 0; }));
+            int pos = 0;
+            for (int g = 0; g < ng; ++g) {
+                const int slot = res[order[g]];
+                const auto offset = a.slot_off ? off[slot] : slot * a.blob;
+                bad += got.ptr[g] != ref.ptr[g] || got.ptr[g] != (unsigned long long) a.cache_base + offset ||
+                       got.start[g] != pos || got.start[g] != ref.start[g];
+                for (int i = 0; i < n; ++i) if (kind[i] == 0 && pick[i] == order[g]) {
+                    bad += got.dst[pos] != i || got.tok[pos] != i / KK || got.dst[pos] != ref.dst[pos] || got.tok[pos] != ref.tok[pos];
+                    ++pos;
+                }
+            }
+            bad += got.start[ng] != pos || got.start[ng] != ref.start[ng];
+            mix(got.start, (ng + 1) * 4); mix(got.dst, pos * 4); mix(got.tok, pos * 4); mix(got.kind, n * 4); mix(q8.data(), qb);
+            if (bench && (trial == 0 || trial == 1 || trial == 63)) {
+                if (trial == 63) {
+                    for (int i = 0; i < n; ++i) pick[i] = i % KK;
+                    std::fill(res.begin(), res.end(), 0);
+                    res[KK] = -1;
+                    pick[0] = (int) KK;
+                    ck(cudaMemcpyAsync(slots, res.data(), NE * 4, cudaMemcpyHostToDevice, s), "mixed slots");
+                    ck(cudaMemcpyAsync(ids, pick.data(), n * 4, cudaMemcpyHostToDevice, s), "mixed ids");
+                    ck(cudaStreamSynchronize(s), "mixed route");
+                    copied = H * 4;
+                }
+                for (bool sparse : {false, true, true, false}) {
+                    const double both = route_us(s, p, r, 0, sparse);
+                    const size_t bytes = ((sparse || !copied) ? copied : xb) + qb;
+                    std::printf("T=%d rows=%zu sparse=%d route us: fork %.3f mapped %zu bytes %.2f GB/s\n",
+                                t, copied / (4 * H), (int) sparse, both, bytes, bytes / (both * 1e3));
+                }
+            }
+        }
+        std::printf("T=%d split hash %016llx mismatches %zu\n", t, (unsigned long long) hash, bad);
+        if (bad) ++g_fail;
+    }
+    cudaFree(pub); cudaFree(offsets); cudaFree(slots); cudaFree(ids);
 }
 
 // --stress N: N peer windows (48 rings each) of random routings - T 1..8, rings with no, few, many or only peer
@@ -591,12 +873,12 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
-                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --a3b [--bench]\n"
+                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --a3b [--route-only] [--bench]\n"
                      "       dec_moe_parity --a3b-mxfp8 [--bench]\n"
                      "       dec_moe_parity --kq [--bench]\n");
         return 2;
     }
-    bool bench = false;
+    bool bench = false, route_only = false;
     int stress_n = 0;
     bool stress_dup = false, stress_torn = false;
     unsigned stress_seed = 4242u;
@@ -604,6 +886,7 @@ int main(int argc, char** argv) {
     std::vector<int> layers;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) { bench = true; continue; }
+        if (std::strcmp(argv[i], "--route-only") == 0) { route_only = true; continue; }
         if (std::strcmp(argv[i], "--stress") == 0 && i + 1 < argc) { stress_n = std::atoi(argv[++i]); continue; }
         if (std::strcmp(argv[i], "--stress-dup") == 0) { stress_dup = true; continue; }
         if (std::strcmp(argv[i], "--stress-torn") == 0) { stress_torn = true; continue; }
@@ -616,6 +899,7 @@ int main(int argc, char** argv) {
     const bool a3b_kq = std::strcmp(argv[1], "--a3b-kq") == 0;
     const bool a3b_mx8 = std::strcmp(argv[1], "--a3b-mxfp8") == 0;
     const bool a3b = a3b_kq || a3b_mx8 || std::strcmp(argv[1], "--a3b") == 0;
+    if (route_only && std::strcmp(argv[1], "--a3b") != 0) return 2;
     const bool nvfp4 = (a3b && !a3b_kq && !a3b_mx8) || std::strcmp(argv[1], "--nvfp4") == 0;
     const bool kq = a3b_kq || std::strcmp(argv[1], "--kq") == 0;
     if (a3b) { H = 2048; FF = 512; NE = 256; KK = 8; MT = K::kDmCap / 8; stress_n = 0; }
@@ -680,6 +964,31 @@ int main(int argc, char** argv) {
     }
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.f, 1.f);
+
+    if (route_only) {
+        combine_check(s0, bench);
+        K::DmRouteArgs a;
+        a.k = (int) KK; a.n_embd = (int) H; a.n_expert = (int) NE; a.layer = 5;
+        a.blob = K::native_expert_layout(40, 40, H, FF).bytes;
+        a.cache_base = dmal<uint8_t>(48 * a.blob);
+        a.plan = dmal<K::DmPlan>(1); a.ctr = dmal<unsigned>(1);
+        a.ring_m = hmap<K::DmRing>(1);
+        a.host_seq_m = hmap<uint32_t>(1); a.peer_seq_m = hmap<uint32_t>(1);
+        a.x_m = hmap<float>(8 * H); a.xq_m = hmap<uint8_t>(8 * H / 32 * 36);
+        auto* dx = dmal<float>(8 * H);
+        std::vector<float> x(8 * H);
+        for (auto& v : x) v = nd(rng);
+        ck(cudaMemcpy(dx, x.data(), 8 * H * 4, cudaMemcpyHostToDevice), "route input");
+        a.x = dx; a.xq = dmal<uint8_t>(8 * H / 32 * 36);
+        K::quantize_q8_1_rows(dx, 8, H, a.xq, s0);
+        ck(cudaStreamSynchronize(s0), "quantize reference");
+        split_route_check(a, x, a.xq, s0, bench);
+        cudaFree(dx); cudaFree(a.xq); cudaFree(a.plan); cudaFree(a.ctr); cudaFree((void*) a.cache_base);
+        cudaFreeHost(a.ring_m); cudaFreeHost(a.host_seq_m); cudaFreeHost(a.peer_seq_m); cudaFreeHost(a.x_m); cudaFreeHost(a.xq_m);
+        cudaStreamDestroy(s0);
+        if (two) cudaStreamDestroy(s1);
+        return g_fail ? 1 : 0;
+    }
 
     for (int l : layers) {
         if (l < 0 || l >= 64 || fmt[l].first < 0) { std::printf("layer %d: no experts\n", l); ++g_fail; continue; }

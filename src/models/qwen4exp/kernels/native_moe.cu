@@ -150,14 +150,16 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
                                    const volatile uint32_t* tag_done = nullptr, uint32_t ring = 0,
                                    const volatile uint32_t* cpu_done = nullptr, unsigned* cpu_seen = nullptr,
                                    const float* __restrict__ sh_gate = nullptr) {
-    static_assert(!WAITC || (TAG && !DEP), "the CPU pool's word is waited for inside a plain launch");
+    static_assert(!WAITC || !DEP, "the CPU pool's word is waited for inside a plain launch");
+    constexpr bool local = WAITC && !TAG;
+    if constexpr (local) { k = KM; n_embd = 2048; }
     __shared__ int s_kind[16];
     // the next kernel (the hc read) may start its blocks and stage weights while this one waits
     if (DEP || WAITC) pdl_launch_dependents();
     const int64_t tk = blockIdx.y;
     if (threadIdx.x < k) s_kind[threadIdx.x] = plan->kind[tk * k + threadIdx.x];
     const int64_t col = 4 * (int64_t(blockIdx.x) * blockDim.x + threadIdx.x);
-    const bool live = col < n_embd;
+    const bool live = local || col < n_embd;
     weights += tk * k;
     float4 v[KM];
     float w[KM];
@@ -177,7 +179,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
     if (!live) return;   // (thread 0 of block (0, 0), WAITC's waiter, has column 0)
     // the mapped rows are read in place; a peer row's own words say it arrived, so its first read needs no wait
     auto mapped_row = [&](int j, int kd) {
-        return reinterpret_cast<const float4*>((kd >= 2 ? peer_rows : cpu_rows) + (tk * k + j) * n_embd + col);
+        return reinterpret_cast<const float4*>((!local && kd >= 2 ? peer_rows : cpu_rows) + (tk * k + j) * n_embd + col);
     };
 #pragma unroll
     for (int j = 0; j < KM; ++j) {
@@ -197,7 +199,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
         // polled while the pool reads its experts).  cpu_seen only ever steps through a window's rings in order, so
         // holding this ring means this ring's word was seen.
         const bool cpu = plan->counts[3] > 0;
-        pmark = !cpu && plan->counts[2] > 0;   // only the peers' rows to wait for
+        pmark = TAG && !cpu && plan->counts[2] > 0;   // only the peers' rows to wait for
         if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
             if (cpu) {
                 st_release_gpu(cpu_seen, ring | 0x80000000u);   // waiting for the pool
@@ -281,7 +283,10 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         const int ki = int(k);
         const volatile uint32_t* none = nullptr;
         unsigned* nseen = nullptr;
-        if (cpu_done != nullptr)
+        if (cpu_done != nullptr && peer_rows_m == nullptr && k == 8 && n_embd == 2048)
+            (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<8, false, false, true>, parts, peer_rows_m, cpu_rows_m, plan,
+                                      weights, shared, output, n_embd, ki, none, ring, cpu_done, cpu_seen, shared_gate);
+        else if (cpu_done != nullptr)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, true, true>, parts, peer_rows_m, cpu_rows_m, plan,
                                       weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate);
         else if (dep && tag_done != nullptr)

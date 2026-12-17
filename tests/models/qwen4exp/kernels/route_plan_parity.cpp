@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -48,6 +49,8 @@ int main() {
     cudaMalloc(&d_e1, 4);
     const uint8_t* base = (const uint8_t*) (uintptr_t) 0x10000000ull;
     long bad = 0, windows = 0;
+    double max_abs = 0, max_rel = 0;
+    uint64_t hash = 1469598103934665603ull;
     for (int it = 0; it < 2000; ++it) {
         const bool big = it % 2 == 1;
         const int NE = big ? 512 : 256, K = big ? 10 : 8;
@@ -57,6 +60,15 @@ int main() {
         std::vector<float> lg((size_t) nt * NE);
         std::normal_distribution<float> nrm(0.0f, 2.0f);
         for (auto& x : lg) x = nrm(rng);
+        if (it < 8) {
+            for (int t = 0; t < nt; ++t) {
+                float* row = lg.data() + t * NE;
+                if (it < 2) std::fill_n(row, NE, 1.f);
+                else if (it < 4) for (int j = 0; j < K; ++j) row[(t + j * 32) % NE] = 12.f - j * .25f;
+                else if (it < 6) std::fill_n(row, K + 2, 12.f);
+                else for (int j = 0; j < K + 1; ++j) row[j] = 12.f - j * 1.e-5f;
+            }
+        }
         std::vector<int32_t> res(NE);
         std::iota(res.begin(), res.end(), 0);
         std::shuffle(res.begin(), res.end(), rng);
@@ -87,7 +99,63 @@ int main() {
         cudaMemcpy(&e1, d_e1, 4, cudaMemcpyDeviceToHost);
         ++windows;
         bad += i0 != i1 || std::memcmp(w0.data(), w1.data(), w0.size() * 4) != 0 || p0 != p1 || e0 != e1;
+        for (size_t j = 0; j < w0.size(); ++j) {
+            uint32_t u;
+            std::memcpy(&u, &w0[j], 4);
+            hash = ((hash ^ (uint32_t) i0[j]) * 1099511628211ull ^ u) * 1099511628211ull;
+        }
+        if (it < 100) {
+            const float* row = lg.data() + (nt - 1) * NE;
+            std::vector<int> order(NE);
+            std::iota(order.begin(), order.end(), 0);
+            std::partial_sort(order.begin(), order.begin() + K, order.end(), [&](int a, int b) {
+                return row[a] == row[b] ? a < b : row[a] > row[b];
+            });
+            double sum = 0;
+            for (int j = 0; j < K; ++j) sum += std::exp((double) row[order[j]] - row[order[0]]);
+            for (int j = 0; j < K; ++j) {
+                const int p = (nt - 1) * K + j;
+                const double ref = std::exp((double) row[order[j]] - row[order[0]]) / sum;
+                const double diff = std::fabs(ref - w0[p]);
+                bad += i0[p] != order[j] || !(diff <= 1.e-5 * ref);
+                max_abs = std::max(max_abs, diff);
+                max_rel = std::max(max_rel, diff / ref);
+            }
+            native_router_multi(d_l + (nt - 1) * NE, d_i1, d_w1, 1, NE, K, s);
+            if (cudaStreamSynchronize(s) != cudaSuccess) return 1;
+            cudaMemcpy(i1.data(), d_i1, K * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(w1.data(), d_w1, K * 4, cudaMemcpyDeviceToHost);
+            bad += std::memcmp(w0.data() + (nt - 1) * K, w1.data(), K * 4) != 0 ||
+                   std::memcmp(i0.data() + (nt - 1) * K, i1.data(), K * 4) != 0;
+        }
     }
+    std::printf("router vs double: max abs %.3e rel %.3e, hash %016llx\n", max_abs, max_rel, (unsigned long long) hash);
+    cudaEvent_t start, end;
+    cudaEventCreate(&start);
+    cudaEventCreate(&end);
+    for (int n : {1, 2, 4, 8}) {
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return 1;
+        for (int i = 0; i < 128; ++i) native_router_multi(d_l, d_i0, d_w0, n, 256, 8, s);
+        if (cudaStreamEndCapture(s, &graph) != cudaSuccess || cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) return 1;
+        std::vector<float> times;
+        for (int i = -5; i < 31; ++i) {
+            float ms = 0;
+            cudaEventRecord(start, s);
+            if (cudaGraphLaunch(exec, s) != cudaSuccess) return 1;
+            cudaEventRecord(end, s);
+            if (cudaEventSynchronize(end) != cudaSuccess || cudaEventElapsedTime(&ms, start, end) != cudaSuccess) return 1;
+            if (i >= 0) times.push_back(1000.f * ms / 128);
+        }
+        std::sort(times.begin(), times.end());
+        const double us = times[times.size() / 2];
+        std::printf("router 256/8 T %d graph %.3f us, %.2f GB/s\n", n, us, n * (256 + 16) * 4 / us / 1000);
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+    }
+    cudaEventDestroy(start);
+    cudaEventDestroy(end);
     std::printf("route_plan_parity: %ld windows, %ld mismatches\n", windows, bad);
     return bad == 0 ? 0 : 1;
 }

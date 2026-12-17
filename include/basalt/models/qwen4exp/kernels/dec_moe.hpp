@@ -108,6 +108,8 @@ struct DmRouteArgs {
 /// Blocks dec_moe_route launches for `n_tok` rows (the arrival counter advances by this much).
 int dec_moe_route_blocks(int n_tok, int n_embd);
 void dec_moe_route(const DmRouteArgs& a, void* stream);
+/// Publish every q8_1 row but only the FP32 rows consumed by the single-card CPU pool.
+void dec_moe_publish_cpu(const DmRouteArgs& a, void* stream);
 /// The staged share of one layer: the same split the ring's kinds make (a.stage_src, a.stage_k, a.res0, a.ids),
 /// the staged blobs copied from host RAM into `staging` (slot q at q * stride, whole 128-byte lines, the blob at its
 /// source's offset within its first line), and their groups into a.plan's staged lists.

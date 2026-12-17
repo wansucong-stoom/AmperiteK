@@ -134,7 +134,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
                             lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
-                            v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, v_.fin_blocks_, &pf);
+                            v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, v_.fin_blocks_,
+                            N == 2048 && K == 8 ? nullptr : &pf);
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
@@ -165,8 +166,10 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 exl3_expert_grouped_v8_dev(f.n_embd, f.n_ff, v8_layer_descs, v_.ids_, P->ptr, P->start, P->counts,
                                            P->dst, P->tok, cap, cap, (const float*) gx, v_.hit_scratch_, parts_out, cs);
             } else {
+                const bool narrow = !v_.batch_rec_ && N == 2048 && K == 8 && cap <= 64 &&
+                                    L.gu_type == 40 && L.up_type == 40 && L.d_type == 40 && L.n_ff == 512;
                 native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
-                                      gx, v_.hit_scratch_, parts_out, cs);
+                                      gx, v_.hit_scratch_, parts_out, cs, narrow ? 12 : 0);
             }
         }
         if (v_.dm_->stage_src != nullptr && (v_.batch_rec_ || v_.dm_->stage_decode)) {   // the staged share, once its copy is in staging
@@ -245,7 +248,10 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         }   // true: the combine is the wait's programmatic dependent
         stamp(l, 23);
         try {
-            dec_moe_combine(v_.parts_, v_.dm_->m_rows, v_.m_ymiss_, v_.dm_->plan, v_.w_, v_.shared_, v_.bo_, N, K, n, nullptr, nullptr,
+            const bool local = N == 2048 && K == 8 && NE == 256 && v_.dm_->tags && !v_.batch_rec_ &&
+                               v_.dm_->pdev < 0 && v_.dm_->xp.empty();
+            const float* peer = local ? nullptr : v_.dm_->m_rows;
+            dec_moe_combine(v_.parts_, peer, v_.m_ymiss_, v_.dm_->plan, v_.w_, v_.shared_, v_.bo_, N, K, n, nullptr, nullptr,
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
