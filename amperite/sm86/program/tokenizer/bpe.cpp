@@ -337,6 +337,15 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     return true;
 }
 
+// When all literals fit a four-byte probe, partition their longest-first lists by prefix.
+// A collision only costs a comparison: a hit still checks the entire literal.
+static uint8_t literal_bucket(const char* p, bool probe) {
+    if (!probe) return (uint8_t) *p;
+    uint32_t word;
+    std::memcpy(&word, p, sizeof word);
+    return (uint8_t) ((word * 0x9e3779b1u) >> 24);
+}
+
 void Tokenizer::build_literals(LiteralSet& set, const std::vector<Literal>& all) {
     set = LiteralSet();
     set.lits = all;
@@ -346,7 +355,7 @@ void Tokenizer::build_literals(LiteralSet& set, const std::vector<Literal>& all)
         if (set.lits[i].text.empty()) continue;
         const uint8_t f = (uint8_t) set.lits[i].text[0];
         if (!set.first[f]) { set.first[f] = true; ++set.distinct_first; set.single_first = f; }
-        set.by_first[f].push_back(i);
+        set.by_first[literal_bucket(set.lits[i].text.data(), set.lits.back().text.size() >= 4)].push_back(i);
     }
     if (set.distinct_first != 1) set.single_first = -1;
 }
@@ -557,6 +566,11 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
     if (!loaded()) { err = "the tokenizer is not loaded"; return false; }
     out.reserve(text.size() / 3 + 16);
     const LiteralSet& set = parse_special ? all_ : always_;
+    const bool probe = !set.lits.empty() && set.lits.back().text.size() >= 4;
+    // The renderer emits spans in text order. Raw requests can also supply an unordered list.
+    const bool ordered = std::is_sorted(plain.begin(), plain.end(),
+                                        [](const Span& a, const Span& b) { return a.begin < b.begin; });
+    size_t next_plain = 0;
     size_t pos = 0, scan = 0;
     const size_t n = text.size();
     // text[a, b) between literals, pre-tokenized afresh at each cut inside it; runs come in text order
@@ -582,7 +596,8 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
                 while (at < n && !set.first[(uint8_t) text[at]]) ++at;
                 if (at >= n) break;
             }
-            for (uint32_t idx : set.by_first[(uint8_t) text[at]]) {
+            if (probe && n - at < 4) break;
+            for (uint32_t idx : set.by_first[literal_bucket(text.data() + at, probe)]) {
                 const Literal& lit = set.lits[idx];
                 if (lit.text.size() <= n - at && std::memcmp(text.data() + at, lit.text.data(), lit.text.size()) == 0) {
                     hit = &lit;
@@ -594,8 +609,13 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
         }
         if (hit == nullptr) break;
         const size_t end = at + hit->text.size();
-        bool inside = false;
-        for (const Span& s : plain) inside = inside || (s.begin <= at && at < s.end);
+        bool inside;
+        if (ordered) {
+            while (next_plain < plain.size() && plain[next_plain].end <= at) ++next_plain;
+            inside = next_plain < plain.size() && plain[next_plain].begin <= at;
+        } else {
+            inside = std::any_of(plain.begin(), plain.end(), [at](const Span& s) { return s.begin <= at && at < s.end; });
+        }
         scan = end;
         if (inside) continue;
         if (at > pos && !encode_run(pos, at)) return false;

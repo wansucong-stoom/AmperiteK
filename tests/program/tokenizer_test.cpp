@@ -111,6 +111,23 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y', 262}));
     CHECK(t.encode("x<|ctl|>y", true, {{1, 8}}, {}, ids, err));
     CHECK(std::find(ids.begin(), ids.end(), 261) == ids.end());
+    // The first two literals are text, including the inner span's end. The third begins at the outer end.
+    const std::string tagged = "<usr><usr><usr><us";
+    CHECK(t.encode(tagged, true, {{0, 10}, {2, 5}}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{'<', 'u', 's', 'r', '>', '<', 'u', 's', 'r', '>', 262, '<', 'u', 's'}));
+    const auto expected = ids;
+    CHECK(t.encode(tagged, true, {{5, 10}, {0, 5}}, {}, ids, err) && ids == expected);
+    CHECK(t.encode(tagged, false, {{0, 5}, {5, 5}, {5, 10}}, {}, ids, err) && ids == expected);
+    // Same prefix, different lengths. A short literal also exercises vocabularies without a four-byte minimum.
+    for (bool short_literal : {false, true}) {
+        Tokenizer prefix;
+        prefix.set_pretokenize(kQwen35);
+        const std::string suffix = short_literal ? ",\"<>\":264}" : "}";
+        CHECK(prefix.load(vocab.substr(0, vocab.size() - 1) + ",\"<usr>+\":263" + suffix, merges,
+                          types.substr(0, types.size() - 1) + (short_literal ? ",3,3]" : ",3]"), err));
+        CHECK(prefix.encode("<usr>+<usr><>", true, {}, {}, ids, err));
+        CHECK(ids == (short_literal ? std::vector<int32_t>{263, 262, 264} : std::vector<int32_t>{263, 262, '<', '>'}));
+    }
     // a cut: each side pre-tokenized on its own (ab, c instead of a, bc), also after a literal
     CHECK(t.encode("abc", false, {}, {2}, ids, err));
     CHECK((ids == std::vector<int32_t>{256, 'c'}));
