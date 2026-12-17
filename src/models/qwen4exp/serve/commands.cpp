@@ -189,6 +189,12 @@ void Engine::at_exit() {
     ba_join();
     apply_pending(true);
     (void) xq_drain();
+    if (basalt::core::decode_events().window) {
+        const std::string events = basalt::core::decode_events().report();
+        if (!events.empty()) basalt::log::info("basalt verify", "%s", events.c_str());
+    }
+    const std::string profile_tail = ver.profile_report();
+    if (!profile_tail.empty()) basalt::log::info("basalt verify", "GPU stages (ms/window):%s", profile_tail.c_str());
     for (int st = 0; st < std::max(n_stages, 1); ++st)
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());
     save_profile("exit");   // QUIT, or the server closed stdin

@@ -120,35 +120,40 @@ void DecodeEvents::record(Kind k, cudaStream_t s, size_t ahead) {
 std::string DecodeEvents::report() {
     if (!on) return {};
     cudaDeviceSynchronize();
-    std::vector<double> v[8];
+    std::vector<double> v[9];
     std::vector<std::pair<double, unsigned>> idle;
     std::vector<size_t> idle_w;
     auto at = [&](size_t w, int k) { return ev[w * kKinds + k]; };
     auto ok = [&](size_t w, int k) { return w * kKinds + k < set.size() && set[w * kKinds + k]; };
     auto el = [&](cudaEvent_t a, cudaEvent_t b) { float ms = 0; cudaEventElapsedTime(&ms, a, b); return (double) ms; };
     for (size_t w = 1; w + 1 <= window; ++w) {
-        bool all = ok(w + 1, kVerifyPre) && ok(w + 1, kRunEntry);
-        for (int k = 0; k < kRunEntry; ++k) all = all && ok(w, k);
-        if (!all) continue;
+        if (!ok(w + 1, kVerifyPre) || !ok(w + 1, kRunEntry) || !ok(w, kVerifyPre) || !ok(w, kVerifyPost) ||
+            !ok(w, kDraftPre) || !ok(w, kDraftPost)) continue;
+        // Single-row windows can commit in place without a separate graph.
+        const bool commit = ok(w, kCommitPre) && ok(w, kCommitPost);
         v[0].push_back(el(at(w, kVerifyPre), at(w, kVerifyPost)));
-        v[1].push_back(el(at(w, kVerifyPost), at(w, kCommitPre)));
-        v[2].push_back(el(at(w, kCommitPre), at(w, kCommitPost)));
+        if (commit) {
+            v[1].push_back(el(at(w, kVerifyPost), at(w, kCommitPre)));
+            v[2].push_back(el(at(w, kCommitPre), at(w, kCommitPost)));
+        }
         v[3].push_back(el(at(w, kVerifyPost), at(w, kDraftPre)));
         v[4].push_back(el(at(w, kDraftPre), at(w, kDraftPost)));
-        const double c = el(at(w, kVerifyPre), at(w, kCommitPost)), d = el(at(w, kVerifyPre), at(w, kDraftPost));
+        const double c = commit ? el(at(w, kVerifyPre), at(w, kCommitPost)) : 0;
+        const double d = el(at(w, kVerifyPre), at(w, kDraftPost));
+        v[8].push_back(commit ? std::min(v[1].back(), v[3].back()) : v[3].back());
         v[5].push_back(el(at(w, kVerifyPre), at(w + 1, kVerifyPre)) - std::max(c, d));
         idle.emplace_back(v[5].back(), tags[w]);
         idle_w.push_back(w);
         v[6].push_back(el(at(w, kVerifyPre), at(w + 1, kVerifyPre)));
         v[7].push_back(el(at(w + 1, kRunEntry), at(w + 1, kVerifyPre)));
     }
-    static const char* nm[8] = {"verify", "verify>commit", "commit", "verify>draft", "draft", "idle before next verify",
-                                "window", "run entry>launch"};
+    static const char* nm[9] = {"verify", "verify>commit", "commit", "verify>draft", "draft", "idle before next verify",
+                                "window", "run entry>launch", "verify>first graph"};
     std::string out;
     char b[400];
     std::snprintf(b, sizeof b, "basalt decode events (GPU ms, %zu windows; median / mean):", v[0].size());
     out = b;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 9; ++i) {
         if (v[i].empty()) continue;
         std::vector<double> x = v[i];
         std::sort(x.begin(), x.end());
@@ -157,6 +162,7 @@ std::string DecodeEvents::report() {
         std::snprintf(b, sizeof b, " %s %.3f/%.3f;", nm[i], x[x.size() / 2], sum / (double) x.size());
         out += b;
     }
+    out += " commits " + std::to_string(v[1].size()) + ";";
     // the idle gap's tail: the mean over the windows by tag, and how much of the total the gaps over 0.1 ms hold
     double tot = 0, big = 0;
     for (auto& g : idle) { tot += g.first; if (g.first > 0.1) big += g.first; }
@@ -217,6 +223,7 @@ std::string DecodeEvents::report() {
             bool ok2 = true;
             for (int k = 0; k < 6; ++k) ok2 = ok2 && h[(size_t) k] > 0;
             if (!ok2) continue;
+            if (!ok(w, kCommitPost)) continue;
             const double c = el(cal, at(w, kCommitPost)), d = el(cal, at(w, kDraftPost));
             const double done = std::max(c, d) + cal_host;
             for (int k = 0; k < 6; ++k) sum[k] += h[(size_t) k] - done;

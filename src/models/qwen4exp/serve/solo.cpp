@@ -7,8 +7,10 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/file.hpp"
 #include "session.hpp"
 
+#include <cstdio>
 #include <utility>
 
 namespace basalt::models::qwen4exp::serve {
@@ -91,6 +93,14 @@ void Engine::warm_dflash2_commit() {
 
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
 void Engine::solo_leave(std::string& e) {
+    if (solo_bound_ != nullptr && basalt::core::decode_events().window) {
+        const std::string events = basalt::core::decode_events().report();
+        if (!events.empty()) basalt::log::info("basalt solo", "%s", events.c_str());
+    }
+    if (solo_bound_ != nullptr && basalt::core::diagnostics().profile) {
+        const std::string stages_ms = ver.profile_report();
+        if (!stages_ms.empty()) basalt::log::info("basalt solo", "GPU stages (ms/window):%s", stages_ms.c_str());
+    }
     if (solo_bound_ == nullptr) {   // without slot sessions the windows ran on the main session: their commit lands now
         if (solo()) (void) ver.wait_commit(e);
         return;
@@ -211,6 +221,16 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (r.row_tokens != nullptr) std::copy(solo_out, solo_out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = solo_out[r.n_tokens - 1];
     if (r.logits != nullptr && !ver.copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};
+    if (!o.diag_logits.empty()) {
+        // One full vocabulary row per verified position, including rejected drafts.
+        std::vector<float> row((size_t) ver.vocab());
+        std::FILE* f = basalt::platform::open_file_utf8(o.diag_logits, "ab");
+        if (!f) return {Status::Error, "qwen4exp: cannot open --diag-logits"};
+        bool ok = true;
+        for (int t = 0; ok && t < r.n_tokens; ++t)
+            ok = ver.copy_logits(t, row.data()) && std::fwrite(row.data(), sizeof(float), row.size(), f) == row.size();
+        if (std::fclose(f) != 0 || !ok) return {Status::Error, "qwen4exp: cannot dump verified logits"};
+    }
     return {};
 }
 

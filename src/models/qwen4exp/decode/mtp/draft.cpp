@@ -174,6 +174,10 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     run_launch_hook();   // no graph ran: the hook still runs, once
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
+    if (static const bool log_tiers = exp_flag("draft_tiers") != 0; log_tiers && !async_) {
+        basalt::log::info("basalt mtp", "tier=%d rows=%lld steps=%d", tier_,
+                          (long long) (tier_ == 0 ? n_tier1_ : n_dvocab_), n);
+    }
     decode_gaps().mark(9);
     if (gstamp_ != nullptr && !async_) {   // --profile: the GPU's idle time before the round and the draft's span
         unsigned long long st[2] = {0, 0};

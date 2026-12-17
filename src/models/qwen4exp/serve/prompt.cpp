@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/prompt.cpp - prompt operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/prefill/chunk_plan.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
@@ -193,6 +194,15 @@ int Engine::init_prompt() {
     }
     any_loan = borrow != nullptr;
     for (size_t i = 1; i < pf_parts.size(); ++i) any_loan = any_loan || pf_parts[i].first >= 0;
+    if (borrow && pf_parts.size() == 1 && basalt::core::exp_flag("ram_plan") && src.complement_ready()) {
+        // Price a prompt chunk against the RAM copies of the cache's last slots.
+        const int64_t backed = src.resident_lent_slots();
+        for (int64_t c = 256; c <= o.prefill_chunk; c += 256) {
+            const int64_t loan = part_slots(pf_parts[0], c);
+            basalt::log::info("basalt serve", "RAM plan: chunk %lld, loan %lld slots, RAM-backed tail %lld slots",
+                              (long long) c, (long long) loan, (long long) backed);
+        }
+    }
     if (any_loan) {
         if (borrow != nullptr)
             basalt::log::info("basalt serve", "the prompt path borrows %lld CUDA0 cache slots (%.2f GiB)",
