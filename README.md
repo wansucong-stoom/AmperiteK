@@ -124,7 +124,7 @@ Arithmetic order matters. A trial that reordered two squares passed all 48 rando
 
 ## Development tests
 
-**2026-12-17, [RTX 3080 Ti Laptop GPU (16 GiB)](#quick-start):** Both engines used the same Qwen4-35B-A3B multilingual v3.2 merge, NVFP4 experts, Q8_0 PLE, FP16 KV, MTP 8, 5,300 GPU expert slots and 11,263 MiB pinned host memory. The fixed placement is for comparison; use automatic placement for normal serving.
+**2026-12-17, [RTX 3080 Ti Laptop GPU (16 GiB)](#quick-start):** The four suites below compare original Amperite with AmperiteK `32abbd7e4`. Both used the same Qwen4-35B-A3B multilingual v3.2 merge, NVFP4 experts, Q8_0 PLE, FP16 KV, MTP 8, 5,300 GPU expert slots and 11,263 MiB pinned host memory. The fixed placement is for comparison; use automatic placement for normal serving.
 
 These are **development observations**. No suite passed all environmental and memory controls. Rates are total tokens divided by engine decode time, excluding loading, warm-up and prefill. Limits are mean enforced GPU power limits, not power draw.
 
@@ -142,6 +142,29 @@ These are **development observations**. No suite passed all environmental and me
 - **Smaller systems:** A separate development build with restricted expert placement reached 26.142 → 27.522 tok/s (+5.28%, 145.54 → 145.42 W) on the same laptop. Mean private working set rose 11.09 MiB. This did not reproduce the OS file cache or physical limits of a machine with 8 GiB VRAM and 16 GiB RAM. Linux, other GPUs, other model families and multi-GPU setups were outside this comparison.
 
 [Test inputs, commands, run-by-run timings and controls](docs/precision/amperitek-ab.md) · [Original Amperite benchmarks](https://github.com/Artiik373/amperite#benchmarks)
+
+### OpenCode CLI: long prompts and a real file read
+
+OpenCode 2.5.1 generated Korean text and Python, continued after an output limit, called `read` and reviewed the file. Long inputs ranged from **103,400 to 106,249 tokens**. With matching expert placement, all ten timed runs produced the same **4,507 token IDs**, 1,496 verification windows and tool arguments per run.
+
+| Comparison | Decode (tok/s) | Change | Limit (W) | CLI time (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Original Amperite → `fd46d60d` | 107.101 → 145.039 | +35.42% | 158.23 → 160.11 | 79.82 → 67.20 |
+| AmperiteK `32abbd7e4` → `fd46d60d`, independent recheck | 139.327 → 145.722 | +4.59% | 158.86 → 159.95 | 71.26 → 68.69 |
+
+In the recheck the mean gap from reasoning to the first answer token on long prompts fell from **184.78 to 70.63 ms** (−61.78%). During decode, the engine and server's combined private working set averaged 204 MiB less, while device-wide VRAM averaged 71 MiB more. Separate diagnostics matched engine GPU allocations in all 1,496 windows. Clock and thermal differences also remained. **Neither series establishes a 20% gain at unchanged memory use.**
+
+One separate attempt released 1,792 MiB of experts under RAM pressure and diverged at Python token 66. It was excluded from timing. The cause remains open. The subsequent [mixed-size v8 fix](docs/precision/amperitek-opencode.md#ram-reclamation) prevents a restored swap slot from overlapping its neighbor. The timed NVFP4 model used uniform sizes. The server passed 225 checks, including four with the actual Qwen4 template. [Run order, memory and test limits](docs/precision/amperitek-opencode.md)
+
+### Server replays without the CLI
+
+The [422-turn replay](docs/precision/amperitek-turns.md#replay-method) tested the server with **103,576–104,483 input tokens**, including tool history. A continued reply uses the engine's tokenized text plus the exact generated IDs. Wide attention selection reuses its histogram to track winning blocks. The engine releases host copies of loaded HC8 weights and checks whether a whole KV image could fit before starting speculative allocation.
+
+The drafter now uses the active slot's token history for PLE read-ahead. CPU experts already in RAM need no file hints. In a [six-run comparison](docs/precision/amperitek-slot.md#422-turns-decode-timing-disabled) with 3,264 GPU slots and 12,030 MiB of pinned experts, original Amperite / published AmperiteK (`32abbd7e4`) / development build `910c43f2` reached **92.737 / 118.868 / 119.802 tok/s** (159.78 / 159.75 / 159.42 W). Mean reasoning-to-answer gaps were **296 / 231 / 71 ms**. Generated IDs and tool arguments matched. A separate dump matched the published build bitwise on 529,914,880 FP32 logits (156.63 / 158.30 W).
+
+The observed decode change was +29.18% vs original and +0.79% vs published. The latter pairs disagreed (−3.00%, +4.56%). Peak combined RSS and mean device use exceeded the published build's by 60 and 32 MiB. Neither comparison passed all memory and clock checks.
+
+In a separate [571-turn replay](docs/precision/amperitek-slot.md#571-turns-decode-timing-disabled) at **140,379–141,286 input tokens**, the original, published and `cd2adaeb` builds reached **94.283 / 117.114 / 124.491 tok/s** (161.37 / 161.02 / 161.30 W). All six runs matched on 1,561 generated IDs, 687 windows and tool arguments. Both pairs improved over the published build (+6.18%, +6.42%), but mean device use rose 11 MiB and the memory clock differed by 1.65%. The two replays used different builds and expert placements. Neither establishes a controlled speedup at unchanged memory use.
 
 ---
 

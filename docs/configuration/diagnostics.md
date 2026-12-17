@@ -39,6 +39,11 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time), then an `X` line: the window's distinct experts per token prefix, all tiers, CPU pool and staged, summed over the layers. |
 | `--reproducible` | serve | Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at a fixed round (waiting for its copies), the prompt split keeps its first cut, and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Greedy requests replayed one at a time from the same start then repeat their text and expert placement; concurrent requests repeat only when they are admitted at the same windows. It changes which path computes an expert (GPU or CPU), not the arithmetic of either. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy and batch rounds. For benchmarks. Config: `"reproducible": true` under `engine`. |
 
+For `--reproducible`, the same start also requires the same memory conditions
+throughout the run. The RAM guard can still release experts, changing the
+available swap slots. Compare residency and file lookups as well as GPU slot
+counts before treating two runs as equivalent.
+
 ## Dumps and speculation tests
 
 | Flag | Binary | What it does |

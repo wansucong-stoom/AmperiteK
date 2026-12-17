@@ -9,6 +9,8 @@ The [long-conversation checks](amperitek-turns.md) cover the subsequent wide
 QSA selection, memory handling and tool-call replay on a separate build.
 The [bound-slot checks](amperitek-slot.md) cover PLE read-ahead, CPU file
 hints and verifier logits from long conversations and file-backed experts.
+The [OpenCode CLI checks](amperitek-opencode.md) cover a real tool call,
+separate GPU allocation measurements and RAM reclamation.
 
 ## Arithmetic
 
