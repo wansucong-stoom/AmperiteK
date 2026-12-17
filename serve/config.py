@@ -573,7 +573,7 @@ def running_count(text: str) -> int:
 
 
 def budget_count(text: str) -> int:
-    """argparse type: a token count, a whole number >= 0 (0: none)."""
+    """argparse type: a whole number >= 0 (0: none)."""
     try:
         n = int(text)
     except ValueError:
@@ -712,6 +712,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests; the next request loads it again")
+    ap.add_argument("--ram-retry-seconds", type=budget_count, default=0, metavar="SECONDS",
+                    help="after a RAM guard stop before the first token, wait for free RAM and retry up to twice "
+                         "within this recovery window (0 = off)")
     ap.add_argument("--model-cache-mib", type=int, default=0, metavar="MIB",
                     help="park a model the router switches away from in RAM, up to this many MiB across all parked "
                          "models (least recently used out first), so switching back is a RAM copy and not a load from the "

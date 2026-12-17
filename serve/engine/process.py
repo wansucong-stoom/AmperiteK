@@ -53,8 +53,7 @@ Protocol (one line each):
 """
 from __future__ import annotations
 
-import os
-
+import gc
 import io
 import json
 import math
@@ -65,6 +64,7 @@ import signal
 import subprocess
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key, gprompt_key
@@ -291,6 +291,8 @@ class ProcessEngine:
     """The resident engine process. Per-request sampling goes as `k=v` keys between max_new and the ids;
     an absent or zero temperature is greedy and not forwarded."""
     silence_s = ENGINE_SILENCE_S         # kept across restart()
+    ram_retry_s = 0
+    ram_retry_floor_mib = 0
     silent_note = None                   # why the server ended a silent engine
     last_err = None                      # an ERR that was the last stdout line
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
@@ -2145,6 +2147,40 @@ class ProcessEngine:
             return [{"owner": self.slot_thread[b] if self.slot_busy[b] else None, "held": self.slot_held[b]}
                     for b in range(self.batch)]
 
+    def _wait_for_ram(self, deadline, cancel, stop_soon):
+        """Leave the engine idle for its cache and expert reclamation. Keep the client connected."""
+        floor = self.ram_retry_floor_mib
+        print(f"[server] RAM guard: waiting for {floor} MiB free before retry", flush=True)
+        gc.collect()
+        try:
+            import psutil
+        except ImportError:
+            return False
+        beat = time.monotonic()
+        stable = 0
+        while not cancel.is_set() and not (stop_soon and stop_soon.is_set()):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            if cancel.wait(min(1.0, left)) or (stop_soon and stop_soon.is_set()):
+                return False
+            if not self.alive():
+                raise self._died()
+            try:
+                free = psutil.virtual_memory().available >> 20
+            except (psutil.Error, OSError, MemoryError):
+                return False
+            now = time.monotonic()
+            if now >= deadline:
+                return False
+            stable = stable + 1 if free >= floor else 0
+            if stable >= 3:
+                return True
+            if now - beat >= 10.0:
+                beat = now
+                yield None
+        return False
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
                  pin_session=False):
         """Yield token ids, and None as a 10 s heartbeat while the engine is quiet. An early-leaving consumer or
@@ -2152,19 +2188,48 @@ class ProcessEngine:
         windows already under way still come and the generator ends at the DONE: the engine holds exactly the prompt
         and every token yielded but the last, so a next request that extends them reads only its new tokens."""
         fallback = getattr(embeddings, "legacy_path", None)
-        if fallback is None:
+        if fallback is None and not self.ram_retry_s:
             yield from self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session)
             return
         emitted = False
-        try:
-            for token in self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session):
-                emitted |= token is not None
-                yield token
-        except EngineError as e:
-            if emitted or str(e) != "media cache miss":
-                raise
-            if not cancel.is_set():
-                yield from self._generate_once(ids, max_new, sampling, cancel, fallback(), session, stop_soon, pin_session)
+        retries = 0
+        deadline = None
+        while True:
+            try:
+                with closing(self._generate_once(ids, max_new, sampling, cancel, embeddings, session,
+                                                 stop_soon, pin_session)) as run:
+                    for token in run:
+                        if token is not None:
+                            emitted = True
+                            yield token
+                            yield from run
+                            return
+                        yield token
+                return
+            except EngineError as e:
+                if emitted:
+                    raise
+                message = str(e)
+                if fallback is not None and message == "media cache miss":
+                    if cancel.is_set():
+                        return
+                    embeddings, fallback = fallback(), None
+                    continue
+                if (not self.ram_retry_s or not self.ram_retry_floor_mib or retries >= 2
+                        or not message.startswith(("RAM low (", "RAM critical (")) or ": request stopped" not in message):
+                    raise
+            # Drop the failed pass's traceback before collecting unused server objects.
+            if cancel.is_set() or (stop_soon and stop_soon.is_set()):
+                return
+            if deadline is None:
+                deadline = time.monotonic() + self.ram_retry_s
+            ready = yield from self._wait_for_ram(deadline, cancel, stop_soon)
+            if cancel.is_set() or (stop_soon and stop_soon.is_set()):
+                return
+            if not ready:
+                raise EngineError(message)
+            retries += 1
+            print(f"[server] RAM guard: RAM recovered, retry {retries}/2", flush=True)
 
     def _generate_once(self, ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session):
         if not self.alive():

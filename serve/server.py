@@ -424,6 +424,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
         engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
+        if a.ram_retry_seconds:
+            engine.ram_retry_s = a.ram_retry_seconds
+            engine.ram_retry_floor_mib = int(flag_value(margs, "--ram-reserve-mib") or RAM_RESERVE_DEFAULT_MIB)
         if cfg.get("log"):                              # follow the engine's log file
             print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)
