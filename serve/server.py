@@ -11,7 +11,6 @@ context are rejected with a 400, never truncated.
 """
 from __future__ import annotations
 
-import copy
 import faulthandler
 import json
 import os
@@ -32,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
-                          engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, read_config,
+                          engine_flags_of, grammar_words, load_config_file, model_line, model_settings, more_samplers_on,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
                           start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
@@ -459,6 +458,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
+    svc.variant = "lora" if cfg.get("lora_head") else getattr(a, "variant", None)
+    svc.lora_head = cfg.get("lora_head")
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
@@ -543,9 +544,12 @@ def _use_utf8_streams() -> None:
 def main() -> int:
     _use_utf8_streams()
     ap = build_parser()
-    engine_bin = ap.parse_known_args(sys.argv[1:])[0].engine_bin
+    cli = ap.parse_known_args(sys.argv[1:])[0]
+    engine_bin = cli.engine_bin
     try:                                                # the engine's say on each flag comes with the registration below
-        settings = model_settings(ap, sys.argv[1:])
+        # Keep the same directory snapshot for the registry and the asynchronous engine checks.
+        config = load_config_file(cli.config, ap) if cli.config else None
+        settings = model_settings(ap, sys.argv[1:], cfg=config)
     except ValueError as e:
         fail(f"--config: {e}")
     a = settings[0][0]                                  # the options every model shares read the same in each
@@ -577,8 +581,8 @@ def main() -> int:
         fail(str(e))
     shared = Shared(logs)
     shared.image_sources = image_sources
-    if a.config:
-        shared.config_entries = copy.deepcopy(read_config(a.config)["models"])
+    if config:
+        shared.config_entries = [m.source for m in config.models]
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
            for i, x in enumerate(used_argv)):
@@ -675,7 +679,7 @@ def main() -> int:
         is named and left out; the others serve."""
         refused = (lambda path, group: flag_refused(engine_bin, path, group)) if engine_bin else None
         try:
-            checked = model_settings(ap, sys.argv[1:], refused)
+            checked = model_settings(ap, sys.argv[1:], refused, cfg=config)
         except ValueError as e:
             return give_up(f"--config: {e}")
         try:

@@ -25,7 +25,7 @@ public:
     /// section (int8 rows rounded once from the BF16 head, the head's only form: weights() stays null) when it has one,
     /// else output.weight's GGUF blocks.
     bool load(const std::vector<std::string>& shards, const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads,
-              std::string& err);
+              std::string& err, const std::string& lora_head = {});
     /// Once the rows have landed: the forms some kernels read are made from them (a Q8_0 head's bit planes, a Q6_K
     /// head's 2-bit copy).
     bool finish(std::string& err);

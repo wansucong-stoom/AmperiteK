@@ -30,6 +30,7 @@ A config file is one JSON object. Outside a quoted string, `//` starts a comment
 - Where a setting goes in a config file: `server` is the `server` block, `entry` a model entry or the top-level `engine`,
   `engine` (an engine flag) the same places, `model entry` a model entry only.
 - **Flash-Next** in the rows below names the `qwen4exp` engine, which also runs Qwen4-35B-A3B: a row for Flash-Next applies to both unless it names a value for one.
+- **AmperiteK:** [switchable LoRA heads](lora-head.md) use `lora-head` or `lora-directory` in a model entry.
 - Keys are flag names without dashes. Switches are `true`. A repeatable option (`allowed-host`, `cors-origin`, `image-url-host`,
   `image-dir`) takes a list. `model` paths are relative to the file.
 - A row marked Flash-Next only stops the start in a model entry or on the command line of another model; in the top-level `engine` it is left out for that model, with a start line ([checks at start](models.md#checks-at-start)).

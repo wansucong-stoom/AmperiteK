@@ -92,6 +92,22 @@ def engine_parser_flags() -> dict:
 
 
 class ConfigFile(unittest.TestCase):
+    def test_adapter_aliases_have_independent_engine_words(self):
+        with tempfile.TemporaryDirectory(dir=TMP.name) as folder:
+            head = Path(folder) / "sample.aklora"
+            head.touch()
+            entry = {"model": "base.basalt", "alias": "Base", "lora-directory": Path(folder).name}
+            path = conf({"models": [entry, {"model": "merged.basalt", "alias": "Merged"}]})
+            models = model_settings(build_parser(), ["--config", path])
+            self.assertEqual([x[0].alias for x in models], ["Base", "Base+sample", "Merged"])
+            self.assertEqual([x[2] for x in models], [[], ["--lora-head", str(head)], []])
+            self.assertEqual(models[0][0].model, models[1][0].model)
+            self.assertEqual(models[0][0].variant, "base")
+            with self.assertRaisesRegex(ValueError, "matching model entry"):
+                model_settings(build_parser(), ["--config", path, "--lora-head=a.aklora"])
+            with self.assertRaisesRegex(ValueError, "without a lora-head"):
+                load_config_file(conf({"models": [dict(entry, lora_head="x")]}), build_parser())
+
     def test_line_comments_in_the_config(self):
         alias = 'https://example.test/a"//b\\'
         entry = json.dumps({"model": "m.basalt", "alias": alias})
@@ -641,6 +657,15 @@ class EveryOption(unittest.TestCase):
             cli = [flag, "5"] if takes_value else [flag]
             cfgv = 5 if takes_value else True
             _, _, _, cli_words = parse(cli)
+            if flag == "--lora-head":
+                with self.assertRaisesRegex(ValueError, "matching model entry"):
+                    parse([], {"engine": {flag: "a.aklora"}})
+                path = conf({"models": [{"model": "m.basalt", flag: "a.aklora"}]})
+                file_words = model_settings(build_parser(), ["--config", path])[0][2]
+                self.assertEqual(file_words, [flag, str(Path(path).parent / "a.aklora")])
+                self.assertEqual(cli_words, [flag, "5"])
+                check_engine_flags(file_words, known, "config")
+                continue
             _, _, file_words, _ = parse([], {"engine": {flag: cfgv}})
             self.assertEqual(cli_words[:1], [flag], flag)
             self.assertEqual(cli_words[1:], ["5"] * takes_value, flag)

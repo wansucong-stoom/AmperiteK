@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from model_file import ModelFile  # noqa: E402
+from model_file import HEADER_BYTES, ModelFile  # noqa: E402
 from serve.models import chat_protocol, dialect_for  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 
@@ -24,12 +24,35 @@ GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p
 
 
 def cache_root() -> Path:
-    return Path.home() / ".cache" / "basalt"
+    return Path.home() / ".cache" / "amperitek"
 
 
 def cache_dir(mf: ModelFile) -> Path:
-    """One cache directory per model, named by the meta section's sha256 prefix."""
-    return cache_root() / mf.sections["meta"][2].hex()[:16]
+    """A head-only merge changes gguf but can leave the entire meta section identical."""
+    key = mf.sections["meta"][2].hex()[:16]
+    if "gguf" in mf.sections:
+        key += "-" + mf.sections["gguf"][2].hex()[:16]
+    return cache_root() / key
+
+
+def adapter_cache_dir(mf: ModelFile, meta: dict, path: str) -> Path:
+    """Check the compiled head before dispatch, and isolate its logs and disk cache."""
+    adapter = ModelFile(path)
+    if (adapter.names() != ["amperitek/base.v1", "output.weight", "meta"]
+            or adapter.section("amperitek/base.v1")[1] != HEADER_BYTES or adapter.section("meta")[1] > HEADER_BYTES):
+        raise ValueError(f"{path}: expected a compiled AmperiteK LoRA head")
+    with open(mf.path, "rb") as f:
+        if f.read(HEADER_BYTES) != adapter.read("amperitek/base.v1"):
+            raise ValueError(f"{path}: LoRA head was compiled for a different base pack")
+    info = json.loads(adapter.read("meta"))
+    head = meta.get("tensors", {}).get("output.weight", {})
+    _, size, digest = adapter.sections["output.weight"]
+    if (not isinstance(info, dict) or "head_i8" in meta or head.get("type") != "Q8_0" or head.get("bytes") != size
+            or info.get("format") != "amperitek.lora-head.v1" or info.get("type") != "Q8_0"
+            or info.get("shape") != head.get("shape") or info.get("head_sha256") != digest.hex()
+            or not all(adapter.verify(name) for name in adapter.names())):
+        raise ValueError(f"{path}: incompatible LoRA head or checksum mismatch")
+    return cache_dir(mf) / ("lora-" + digest.hex()[:16])
 
 
 def with_conversation_dir(words: list[str], cdir: Path) -> list[str]:
@@ -123,7 +146,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     mf = ModelFile(path)
     meta = json.loads(mf.read("meta"))
     path = os.path.abspath(path)
-    cdir = cache_dir(mf)
+    overlay = flag_value(list(spec.engine_words), "--lora-head")
+    cdir = adapter_cache_dir(mf, meta, overlay) if overlay else cache_dir(mf)
     words = with_conversation_dir(list(spec.engine_words), cdir)
     args = ["--model", path]   # settings come from the engine defaults and the server
     args += words
@@ -133,6 +157,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture") or meta.get("arch"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log")}
     cfg["tokenizer"] = tokenizer_files(mf, cfg["arch"])
+    if overlay:
+        cfg["lora_head"] = Path(overlay).stem
     if vision and dialect_for(cfg["arch"]).in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")

@@ -109,6 +109,8 @@ class Service:
     external_sleep = False                              # only an explicit wake may take the GPU back
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
+    variant = None
+    lora_head = None
 
     def model_entry(self) -> dict:
         """This model's row in /v1/models: the OpenAI model object, plus what clients read from it — the context as
@@ -125,6 +127,10 @@ class Service:
                                 if self.vision is not None else ["text"],
                                 "output_modalities": ["text"]},
                "reasoning": {"supported_efforts": self.dialect.supported_efforts()}}
+        if self.variant:
+            row["variant"] = self.variant
+        if self.lora_head:
+            row["lora_head"] = self.lora_head
         if n_ctx:
             row["context_length"] = n_ctx       # the top-level field OpenAI-shaped clients read; an unknown context is left out
         return row

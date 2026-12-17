@@ -20,6 +20,17 @@ Hy4-flash runs on an RTX 3090 (the README's measurements). Still open on Ampere:
 
 Measurements in the table below that name a 450 W power limit were taken by upstream Adamant on an RTX 4090 (sm_89); they are not rerun on sm_86.
 
+## Switchable output projection
+
+AmperiteK's optional [LoRA head](../configuration/lora-head.md) uses `Q8_0(W + (B @ A) * factor)`.
+The converter computes in FP32 from the checkpoint, with `factor = scale * alpha / r`
+(`sqrt(r)` replaces `r` for rank-stabilized LoRA). It checks `Q8_0(W)` against the pack.
+The adapter is an intentional change relative to the bare model. Compare its bytes with a
+merge using the same inputs, rounding and operation order. An arbitrary pre-merge need not
+match. The selected bytes enter the usual native head before packing and draft binding.
+In the multilingual v3.2 check, the compiled and merged Q8_0 projections matched
+byte for byte across all 248,320 rows (540,344,320 bytes).
+
 ## Execution changes
 
 | Operation | Amperite implementation | Numerical consequence requiring validation |

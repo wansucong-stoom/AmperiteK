@@ -10,6 +10,7 @@ namespace basalt::models::qwen4exp {
 struct Options : CommonOptions {
     /// The GGUF that carries the n-gram (PLE) table: empty reads it from the model file.
     std::string ple_gguf;
+    std::string lora_head;   ///< compiled output projection for this exact pack
     /// The forms the pack's weights are in, from its sections (qfn_run): the prompt path's readers and buffers follow them.
     /// The forms the pack's weights are in, from its sections (engine_run): the prompt path's readers and buffers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)

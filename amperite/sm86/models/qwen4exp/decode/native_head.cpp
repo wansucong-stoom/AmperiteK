@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/decode/lora_head.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/loader.hpp"
@@ -80,11 +81,16 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, const ModelF
 }
 
 bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& mf, int64_t n_in, int64_t n_out,
-                      LoadPlan& reads, std::string& err) {
+                      LoadPlan& reads, std::string& err, const std::string& lora_head) {
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
         err = "native head requires positive int32 dimensions and whole 256-value rows";
         return false;
+    }
+    FileRange overlay;
+    if (!lora_head.empty()) {
+        if (mf.meta().get("head_i8")) { err = "--lora-head requires a Q8_0 head"; return false; }
+        if (!models::qwen4exp::lora_head_range(mf, lora_head, n_in, n_out, overlay, err)) return false;
     }
     if (mf.meta().get("head_i8") != nullptr) return load_i8(mf, n_in, n_out, reads, err);
     try {
@@ -103,6 +109,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
         }
         basalt::kernels::fitq1::Record record;
         const uint64_t bytes = head_bytes(gguf, *tensor, &record);
+        if (!overlay.empty() && (tensor->type != 8 || bytes != overlay.bytes)) {
+            err = "--lora-head requires matching Q8_0 rows";
+            return false;
+        }
         const uint64_t payload = gguf.file_size() - gguf.data_start();
         if (tensor->offset > payload || bytes > payload - tensor->offset) {
             err = "native head: truncated output.weight payload";
@@ -123,8 +133,9 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
         }
         if (basalt::fitq1_tensor_type(tensor->type)) basalt::kernels::fitq1_register(weights, record);
         LoadItem it;   // read in the caller's pass; finish() rewrites the rows once they have landed
-        it.file = reads.file(gguf.path());
-        it.off = gguf.data_start() + tensor->offset;
+        it.file = reads.file(overlay.empty() ? gguf.path() : overlay.path);
+        it.off = overlay.empty() ? gguf.data_start() + tensor->offset : overlay.offset;
+        if (!overlay.empty()) basalt::log::info("basalt generate", "LoRA head: %s", overlay.path.c_str());
         it.bytes = bytes;
         it.dev = weights;
         it.device = dev;

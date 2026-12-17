@@ -13,6 +13,13 @@ __pycache__/
 /.venv/
 /models/
 /packs/
+/adapters/
+*.basalt
+*.aklora
+*.safetensors
+*.gguf
+/basalt_config.json
+/basalt_config.totals*.json
 /mtp/
 /tmp/
 /.ccache/

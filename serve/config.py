@@ -107,6 +107,7 @@ class ModelEntry:
     shared_words: list[str] = field(default_factory=list)
     own_words: list[str] = field(default_factory=list)
     vision_exe: str | None = None
+    source: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -227,6 +228,8 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         name = config_name(key)
         if name in ENTRY_OPTIONS:
             raise ValueError(f"engine.{key}: set it in a model entry")
+        if name in ("lora-head", "lora-directory", "variant"):
+            raise ValueError(f"engine.{key}: set it on the matching model entry")
         if name in MODEL_OPTIONS:
             shared_model[name] = option_words("engine", key, value, known[name], here)
         elif name in known:
@@ -234,7 +237,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         else:
             shared_engine[name] = engine_words(key, value)
     models: list[ModelEntry] = []
-    for i, entry in enumerate(entries):
+    for i, entry in enumerate(expand_adapters(entries, here)):
         where = f"models[{i}]"
         if not isinstance(entry.get("model"), str) or not entry["model"].strip():
             raise ValueError(f'{where}: "model" names the model file')
@@ -242,7 +245,14 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         entry_engine: dict[str, list[str]] = {}
         for key, value in entry.items():
             name = config_name(key)
-            if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
+            if name == "variant":
+                if value not in ("base", "merged"):
+                    raise ValueError(f"{where}.variant: expected base or merged")
+            elif name == "lora-head":
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"{where}.{key}: expected an adapter file path")
+                entry_engine[name] = engine_words(name, str(here / os.path.expanduser(value)))
+            elif name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
                 entry_model[name] = option_words(where, key, value, known[name], here)
             elif name in known:
                 raise ValueError(f'{where}.{key}: a server option, set it under "server"')
@@ -255,11 +265,34 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         vision_exe = entry.get("vision-exe") or entry.get("vision_exe")
         if vision_exe is not None and not isinstance(vision_exe, str):
             raise ValueError(f'{where}.vision-exe: expected a string path')
-        models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words, vision_exe))
+        models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words, vision_exe, entry))
     return ConfigFile(server_argv, models)
 
 
-def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) -> list[tuple]:
+def expand_adapters(entries: list[dict], here: Path):
+    """A model with a directory is selectable both bare and with each compiled head."""
+    for entry in entries:
+        dirs = [k for k in entry if config_name(k) == "lora-directory"]
+        if not dirs:
+            yield entry
+            continue
+        bare = dict(entry)
+        folder = bare.pop(dirs[0])
+        if (len(dirs) != 1 or not isinstance(folder, str) or not folder.strip()
+                or not isinstance(bare.get("alias"), str) or not bare["alias"].strip()):
+            raise ValueError("lora-directory requires a directory path and a model alias")
+        if any(config_name(k) == "lora-head" for k in bare) or bare.get("variant", "base") != "base":
+            raise ValueError("lora-directory requires the base model without a lora-head")
+        root = here / os.path.expanduser(folder)
+        if not root.is_dir():
+            raise ValueError(f"lora-directory: directory not found: {root}")
+        yield {**bare, "variant": "base"}
+        for head in sorted(root.glob("*.aklora")):
+            if head.is_file():
+                yield {**bare, "alias": f"{bare['alias']}+{head.stem}", "lora-head": str(head)}
+
+
+def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None, cfg: ConfigFile | None = None) -> list[tuple]:
     """parse_settings() for each model the server runs: the --config file's entries, else the command line's one.
     `refused(path, group)` says a model has no such engine flag; a top-level setting it refuses is left out of that model's
     words and named in `a.skipped`. With --config the command line's settings apply to every entry."""
@@ -270,7 +303,10 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
     if given:
         verb = "is" if len(given) == 1 else "are"
         raise ValueError(f"{' and '.join(given)} {verb} not supported when using a config file")
-    cfg = load_config_file(a_cli.config, ap)
+    if any(word.partition("=")[0] == "--lora-head" for word in cli):
+        raise ValueError("with --config set lora-head on the matching model entry")
+    if cfg is None:
+        cfg = load_config_file(a_cli.config, ap)
     # the engine probes of every entry run at once; one probe per distinct (model file, flag group)
     probes = list(dict.fromkeys((entry.path, tuple(group)) for entry in cfg.models for group in engine_groups(entry.shared_words)))
     answers = dict(zip(probes, parallel_map(lambda p: refused(p[0], list(p[1])), probes))) if refused is not None else {}
@@ -284,6 +320,7 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
                 kept += group
         settings = parse_settings(ap, cli, cfg.server_argv, entry.argv, kept + entry.own_words)
         settings[0].skipped = skipped
+        settings[0].variant = entry.source.get("variant")
         out.append(settings)
     return out
 
