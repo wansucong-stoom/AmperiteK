@@ -13,7 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
-#include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/greedy_rows.hpp"
 #include <algorithm>
 #include <exception>
 #include <string>
@@ -159,13 +159,9 @@ bool Verifier::WindowRecorder::head() {
                 return false;
             }
         }
-        // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
-        // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
-        // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        SamplerParams sp;
-        sp.greedy = true;
-        sp.temperature = 0.0f;
-        sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
+        // Routing has finished. Reuse its logits for the graph's plain argmax; run() resamples
+        // requests with penalties or random draws from the untouched head logits after replay.
+        sample_greedy_rows(v_.head_logits_, T, (int) v_.n_vocab_, v_.m_out_, v_.logits_, (int) g.n_expert, cs);
     }
     stamp(g.n_layers, 1);
     return true;

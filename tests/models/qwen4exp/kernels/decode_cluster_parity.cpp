@@ -18,9 +18,11 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/greedy_rows.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -322,6 +324,85 @@ template <typename F> float time_us(cudaStream_t cs, F&& f, int reps = 300) {
     return ms * 1000.f / (float) reps;
 }
 
+// The plain greedy path does not require cluster support. Replay each width with changing rows,
+// and move each input through every row of the graph before comparing to its serial answer.
+int greedy_rows(bool timed) {
+    std::mt19937 rng(7301);
+    cudaStream_t cs;
+    ck(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream");
+    k::SamplerParams sp;
+    sp.greedy = true;
+    sp.temperature = 0.f;
+    int bad = 0, checked = 0;
+    uint64_t hash = 14695981039346656037ull;
+    for (int nv : {8193, 40794, 106568, 248320, 248321, 262144, 262145}) {
+        std::vector<float> src((size_t) nv * aPatterns);
+        int expected[aPatterns]{};
+        for (int p = 0; p < aPatterns; ++p) {
+            float* r = src.data() + (size_t) p * nv;
+            fill_logits(r, nv, p, rng);
+            float best = -kInf;
+            for (int v = 0; v < nv; ++v)
+                if (r[v] > best) best = r[v], expected[p] = v;
+        }
+        for (int T : {1, 2, 4, 8}) {
+            std::vector<float> host((size_t) T * nv);
+            Dev<float> logits(host.size()), tmp(T * 256 + 1);
+            Dev<int> old(T), ids(T);
+            ck(cudaMemset(tmp.p, 0, tmp.n * sizeof(float)), "scratch");
+            ck(cudaDeviceSynchronize(), "scratch init");
+            auto record = [&](bool split) {
+                cudaGraph_t g;
+                cudaGraphExec_t exec;
+                ck(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal), "capture");
+                if (split) k::sample_greedy_rows(logits.p, T, nv, ids.p, tmp.p, 256, cs);
+                else k::sample_tokens(logits.p, T, nv, nullptr, 0, sp, old.p, cs);
+                ck(cudaStreamEndCapture(cs, &g), "end capture");
+                ck(cudaGraphInstantiate(&exec, g, 0), "instantiate");
+                ck(cudaGraphDestroy(g), "destroy");
+                return exec;
+            };
+            const auto a = record(false), b = record(true);
+            for (int p = 0; p < aPatterns; ++p) {
+                for (int t = 0; t < T; ++t)
+                    std::copy_n(src.data() + (size_t) ((t + p) % aPatterns) * nv, nv, host.data() + (size_t) t * nv);
+                logits.put(host);
+                ck(cudaGraphLaunch(a, cs), "reference");
+                ck(cudaGraphLaunch(b, cs), "split");
+                ck(cudaStreamSynchronize(cs), "sync");
+                const auto x = old.get(), y = ids.get();
+                for (int t = 0; t < T; ++t) {
+                    if (x[t] != y[t] || x[t] != expected[(t + p) % aPatterns]) {
+                        std::printf("FAIL nv %d T %d row %d case %s: %d vs %d (host %d)\n", nv, T, t,
+                                    am_name((t+p) % aPatterns), x[t], y[t], expected[(t+p) % aPatterns]);
+                        ++bad;
+                    }
+                    hash = (hash ^ (unsigned) x[t]) * 1099511628211ull;
+                    ++checked;
+                }
+            }
+            if (tmp.get().back() != 0.f) ++bad;
+            if (timed && ((nv == 40794 || nv == 106568) ? T == 1 : nv == 248320)) {
+                std::copy_n(src.begin(), host.size(), host.begin());
+                logits.put(host);
+                for (auto e : {a, b, b, a}) {
+                    float us[7];
+                    for (auto& sample : us)
+                        sample = time_us(cs, [&] { ck(cudaGraphLaunch(e, cs), "replay"); }, 128);
+                    std::sort(us, us + 7);
+                    std::printf("greedy graph nv %d T %d %s %.3f us %.1f GB/s (logical logits)\n",
+                                nv, T, e == a ? "plain" : "split", us[3], 4.0 * T * nv / (1000 * us[3]));
+                }
+            }
+            ck(cudaGraphExecDestroy(a), "destroy a");
+            ck(cudaGraphExecDestroy(b), "destroy b");
+        }
+    }
+    ck(cudaStreamDestroy(cs), "destroy stream");
+    std::printf("greedy rows %d, errors %d, reference hash %016llx\n", checked, bad, (unsigned long long) hash);
+    return bad != 0;
+}
+
 int bench() {
     std::mt19937 rng(11);
     const k::QsaShapes s = k::qsa_real_shapes();
@@ -379,6 +460,9 @@ int bench() {
 
 int main(int argc, char** argv) {
     const bool do_bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    if (argc > 1 && std::strcmp(argv[1], "--greedy") == 0)
+        return greedy_rows(argc > 2 && std::strcmp(argv[2], "--bench") == 0);
+    if (!do_bench && greedy_rows(false)) return 1;
     const bool verbose = argc > 2 && std::strcmp(argv[2], "-v") == 0;
     int dev = 0, major = 0;
     ck(cudaGetDevice(&dev), "device");

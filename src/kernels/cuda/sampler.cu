@@ -30,6 +30,7 @@
 // logits sorted in the selection order (`sampler_wide_keys_kernel`, a radix sort), then `sampler_wide_tail_kernel`,
 // the same arithmetic over the sorted list.
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/greedy_rows.hpp"
 #include "basalt/core/diag.hpp"
 #include "philox.cuh"
 
@@ -158,6 +159,58 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
         // A tie between two `-inf` candidates leaves `wi == n_vocab`, and the serial version answered 0.
         if (lane == 0) out[t] = (wi < n_vocab) ? wi : 0;
     }
+}
+
+// Each lane has already excluded NaNs and -inf. Canonicalize signed zero for the integer max.
+__device__ __forceinline__ int2 greedy_warp(float value, int index) {
+    const int bits = __float_as_int(value == 0.f ? 0.f : value);
+    const int key = bits ^ ((bits >> 31) & 0x7fffffff);
+    const int winner = __reduce_max_sync(0xffffffffu, key);
+    const int id = __reduce_min_sync(0xffffffffu, key == winner ? index : INT_MAX);
+    return make_int2(winner ^ ((winner >> 31) & 0x7fffffff), id);
+}
+
+constexpr int kGreedySpan = 2048;
+constexpr int kGreedyBlocks = 128;
+__global__ void greedy_parts_kernel(const float* __restrict__ logits, int vocab, float* __restrict__ scratch) {
+    const int row = blockIdx.y, tid = threadIdx.x;
+    const int start = blockIdx.x * kGreedySpan + tid;
+    const float* x = logits + (size_t) row * vocab;
+    float best = -INFINITY;
+    int id = INT_MAX;
+#pragma unroll
+    for (int i = 0; i < kGreedySpan; i += 256) {
+        const int v = start + i;
+        const float s = v < vocab ? x[v] : -INFINITY;
+        if (s > best) best = s, id = v;
+    }
+    const int2 pair = greedy_warp(best, id);
+    __shared__ int2 partial[8];
+    if ((tid & 31) == 0) partial[tid >> 5] = pair;
+    __syncthreads();
+    if (tid < 32) {
+        const int2 part = partial[tid & 7];
+        const int2 result = greedy_warp(__int_as_float(part.x), part.y);
+        if (tid == 0) {
+            float* dst = scratch + row * 2 * gridDim.x + blockIdx.x;
+            dst[0] = __int_as_float(result.x);
+            dst[gridDim.x] = __int_as_float(result.y);
+        }
+    }
+}
+
+__global__ void greedy_merge_kernel(const float* __restrict__ scratch, int blocks, int* __restrict__ out) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    const float* p = scratch + row * 2 * blocks;
+    float best = -INFINITY;
+    int id = INT_MAX;
+#pragma unroll
+    for (int i = 0; i < kGreedyBlocks; i += 32) {
+        const int v = lane + i;
+        if (v < blocks && p[v] > best) best = p[v], id = __float_as_int(p[blocks + v]);
+    }
+    const int2 result = greedy_warp(best, id);
+    if (!lane) out[row] = result.y == INT_MAX ? 0 : result.y;
 }
 
 /// /// **THE SAME ARGMAX ON A THREAD-BLOCK CLUSTER, FOR THE CALLS WITHOUT PENALTIES.**  One block per token
@@ -2024,6 +2077,26 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
         std::exit(1);
     }
     return true;
+}
+
+void sample_greedy_rows(const float* logits, int rows, int vocab, int* out, float* scratch, int words_per_row,
+                        void* stream) {
+    if (rows <= 0 || vocab <= 0) return;
+    const int blocks = 1 + (vocab - 1) / kGreedySpan;
+    if (rows > 65535 || blocks < 16 || blocks > kGreedyBlocks || !scratch || words_per_row < 2 * blocks) {
+        SamplerParams p;
+        p.greedy = true;
+        p.temperature = 0.f;
+        sample_tokens(logits, rows, vocab, nullptr, 0, p, out, stream);
+        return;
+    }
+    const cudaStream_t cs = (cudaStream_t) stream;
+    greedy_parts_kernel<<<dim3(blocks, rows), 256, 0, cs>>>(logits, vocab, scratch);
+    greedy_merge_kernel<<<rows, 32, 0, cs>>>(scratch, blocks, out);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        basalt::log::error("basalt", "sample_greedy_rows: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
