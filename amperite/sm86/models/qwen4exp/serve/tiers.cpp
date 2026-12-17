@@ -351,6 +351,11 @@ bool Engine::xq_round() {
     ahead_ready_ = false;
     const auto& swaps = ranked_swaps_;
     xq.clear();
+    struct Evict { void* dst; const void* from; size_t bytes; };
+    std::vector<Evict> evict;
+    const bool parallel = !peer.valid() && !multi_gpu && srcp == &src && src.complement_pinned() &&
+                          !ba_job && !timing && g.n_embd == 2048 && xq_across;
+    if (parallel) evict.reserve(swaps.size());
     size_t n_noplace = 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (peer_excl) {
@@ -388,8 +393,10 @@ bool Engine::xq_round() {
             uint8_t* dst = src.spare_take(s.lout, off, s.out);
             if (dst == nullptr) { ++n_noplace; return true; }   // no free place: a later round
             const size_t bytes = (size_t) lay.blob_size(s.lout, s.out);
-            if (cudaMemcpyAsync(dst, xcache.device_slot(slot), bytes,
-                                cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
+            if (parallel && off <= src.pinned_bytes() && bytes <= src.pinned_bytes() - off) {
+                evict.push_back({dst, xcache.device_slot(slot), bytes});
+            } else if (cudaMemcpyAsync(dst, xcache.device_slot(slot), bytes,
+                                       cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
                 basalt::log::error("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
                              (int) s.lout, (int) slot, cudaGetErrorString(cudaGetLastError()));
                 (void) cudaStreamSynchronize(adapt_stream);
@@ -443,8 +450,39 @@ bool Engine::xq_round() {
     }
     xq_swapped += (int64_t) xq.size();
     xq_noplace += (int64_t) n_noplace;
+    static const bool trace_ram = basalt::core::exp_flag("ram_plan") != 0;
+    if (trace_ram && !xq.empty()) {
+        std::string round;
+        for (const XSwap& x : xq) {
+            round += " " + std::to_string(x.slot) + ":" + std::to_string(x.lout * g.n_expert + x.out) +
+                     ":" + std::to_string(x.layer * g.n_expert + x.in) + ":" + std::to_string(x.xchg);
+        }
+        basalt::log::info("basalt serve", "RAM transfers slot:out:in:copy%s", round.c_str());
+    }
     if (!xq.empty()) {
-        cudaEventRecord(adapt_ev, adapt_stream);
+        if (evict.empty()) {
+            cudaEventRecord(adapt_ev, adapt_stream);
+        } else {
+            // Only the enqueue work moves. The victim stays readable until the next advance.
+            xq_copy_ok.assign(1, 0);
+            ba_thr.run([this, jobs = std::move(evict)] {
+                const basalt::core::OnDevice on(0);
+                for (const auto& j : jobs) {
+                    const auto e = cudaMemcpyAsync(j.dst, j.from, j.bytes, cudaMemcpyDeviceToHost, adapt_stream);
+                    if (e != cudaSuccess) {
+                        basalt::log::error("basalt serve", "eviction copy: %s", cudaGetErrorString(e));
+                        return;
+                    }
+                }
+                const auto e = cudaEventRecord(adapt_ev, adapt_stream);
+                if (e != cudaSuccess) {
+                    basalt::log::error("basalt serve", "eviction event: %s", cudaGetErrorString(e));
+                    return;
+                }
+                xq_copy_ok[0] = 1;
+            });
+            ba_job = true;
+        }
         xq_stage = 1;
     }
     for (float& v : drive.d.usage) v *= fast_decay;
@@ -455,6 +493,15 @@ bool Engine::xq_round() {
 bool Engine::xq_advance(bool wait) {
     if (xq_stage == 0) return true;
     ba_join();   // the round's copies may still be queuing on the worker; this step reads and clears what they write
+    if (xq_stage == 1 && !xq_copy_ok.empty() && !xq_copy_ok[0]) {
+        if (cudaStreamSynchronize(adapt_stream) != cudaSuccess) return false;
+        for (const XSwap& x : xq)
+            if (x.xchg) src.spare_return(x.lout, x.off);
+        xq.clear();
+        xq_copy_ok.clear();
+        xq_stage = 0;
+        return false;
+    }
     if (xq_stage == 2) ver.flush_post_launch();
     const bool nowait = xq_stage == 2 && xq_words && !wait && !xq_word_failed;
     if (!nowait && !sync_event(adapt_ev, "adaptive advance sync")) return false;

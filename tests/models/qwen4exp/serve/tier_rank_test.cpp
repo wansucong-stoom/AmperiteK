@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <tuple>
 
 namespace {
 using basalt::models::qwen4exp::serve::Swap;
@@ -190,12 +191,12 @@ void randomize(Fixture& f, std::mt19937& rng, unsigned kind, unsigned resident_p
     }
 }
 
-void benchmark(const std::vector<Fixture>& tables) {
+void benchmark(const std::vector<Fixture>& tables, size_t base, size_t cap) {
     using Clock = std::chrono::steady_clock;
     constexpr int passes = 8;
     SwapRanker ranker;
     std::vector<Swap> current;
-    (void) ranker.across(tables.front().input(), 96, 384, 192, current);
+    (void) ranker.across(tables.front().input(), base, cap, 2 * base, current);
     auto sample = [&](bool fast) {
         size_t checksum = 0;
         const auto begin = Clock::now();
@@ -203,12 +204,12 @@ void benchmark(const std::vector<Fixture>& tables) {
             for (const Fixture& table : tables) {
                 const auto input = table.input();
                 if (fast) {
-                    const bool sat = ranker.across(input, 96, 384, 192, current);
+                    const bool sat = ranker.across(input, base, cap, 2 * base, current);
                     checksum += current.size() + (size_t) sat;
                     if (!current.empty()) checksum += (size_t) current.front().in;
                 } else {
                     std::vector<Swap> old;
-                    const bool sat = legacy_rank(input, true, 0.0f, 96, 384, old);
+                    const bool sat = legacy_rank(input, true, 0.0f, base, cap, old);
                     checksum += old.size() + (size_t) sat;
                     if (!old.empty()) checksum += (size_t) old.front().in;
                 }
@@ -218,8 +219,8 @@ void benchmark(const std::vector<Fixture>& tables) {
         return std::pair{us, checksum};
     };
     const auto old1 = sample(false), fast1 = sample(true), fast2 = sample(true), old2 = sample(false);
-    std::printf("tier rank %dx%d (across, base 96, cap 384): %.2f -> %.2f us/call, checksums %zu/%zu\n",
-                kLayers, kExperts, (old1.first + old2.first) / 2, (fast1.first + fast2.first) / 2,
+    std::printf("tier rank %dx%d (across, base %zu, cap %zu): %.2f -> %.2f us/call, checksums %zu/%zu\n",
+                kLayers, kExperts, base, cap, (old1.first + old2.first) / 2, (fast1.first + fast2.first) / 2,
                 old1.second + old2.second, fast1.second + fast2.second);
 }
 }  // namespace
@@ -264,6 +265,12 @@ int main() {
     boundary.res = {1, 1, 1, 1, -1, -1, -1, -1};
     boundary.usage = {0.0f, 1.0f, 1.0f, 2.0f, std::nextafter(2.5f, 0.0f), 2.5f, 1.5f, 1e20f};
     if (!compare.check(boundary, "representable neighbors at the exact gain threshold", 4)) return 1;
+    Fixture signed_keys(2, 4);
+    signed_keys.res = {1, 2, 3, 4, -1, -1, -1, -1};
+    signed_keys.profile = {INT32_MIN, INT32_MAX, 0, 0, INT32_MIN, INT32_MAX, 0, 0};
+    signed_keys.peer = {-1, -1, -1, -1, 0, 1, -1, -1};
+    signed_keys.usage = {0.0f, -0.0f, 0.0f, 0.0f, 2.0f, 12.0f, 2.0f, 1.25f};
+    if (!compare.check(signed_keys, "peer penalty, signed zero and full profile rank range", 4)) return 1;
 
     std::mt19937 rng(0x701ace);
     std::vector<Fixture> bench_tables;
@@ -280,7 +287,11 @@ int main() {
         }
     }
     if (!snapshot_checks(bench_tables.front())) return 1;
-    benchmark(bench_tables);
+    for (const auto& table : bench_tables)
+        if (!compare.check(table, "shortlist boundary", 25)) return 1;
+    benchmark(bench_tables, 25, 25);
+    benchmark(bench_tables, 25, 100);
+    benchmark(bench_tables, 96, 384);
     std::printf("tier rank: %d ordered parity comparisons passed\n", compare.comparisons);
     return 0;
 }

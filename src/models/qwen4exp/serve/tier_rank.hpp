@@ -1,11 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <span>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -65,48 +65,55 @@ public:
         constexpr size_t once_cap = 16;
         swaps.clear();
         swaps.reserve(std::min(std::max(base, cap), input.usage.size() / 2));
-        cand_.clear();
-        vict_.clear();
-        once_.clear();
-        cand_.reserve(input.usage.size());
-        vict_.reserve(input.usage.size());
-        once_.reserve(input.usage.size());
-        for (int32_t l = 0; l < input.layers; ++l) {
-            const size_t off = (size_t) l * input.experts;
-            for (int32_t e = 0; e < input.experts; ++e) {
-                const size_t i = off + e;
-                if (input.reserved(i)) continue;
-                const float u = input.usage[i];
-                if (input.res[i] >= 0) vict_.push_back({u, input.profile[i], l, e});
-                else if (u >= 1.5f)
-                    cand_.push_back({input.on_peer(i) ? u - kPromoteMargin : u, input.profile[i], l, e});
-                else if (u >= once_bar && !input.on_peer(i)) once_.push_back({u, input.profile[i], l, e});
-            }
+        const size_t n = input.usage.size();
+        if (!n || (base == 0 && cap == 0 && saturation == 0)) return saturation == 0;
+        // Compact both queues into opposite ends. Only the selected pairs need layer coordinates.
+        entries_.resize(n);
+        once_.resize(n);
+        size_t nc = 0, nv = 0, no = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (input.reserved(i)) continue;
+            const bool resident = input.res[i] >= 0;
+            const bool peer = !resident && input.on_peer(i);
+            const float u = input.usage[i];
+            const float score = peer ? u - kPromoteMargin : u;
+            const Entry e = entry(score, input.profile[i], (uint32_t) i);
+            entries_[resident ? n - 1 - nv : nc] = e;
+            nc += !resident & (u >= 1.5f);
+            nv += resident;
+            if (!resident & !peer & (u >= once_bar) & (u < 1.5f)) once_[no++] = e;
         }
 
-        const size_t pairs = std::min({cand_.size(), vict_.size(), std::max(cap, saturation)});
-        const size_t vict_needed = once_.empty() ? pairs : std::min(vict_.size(), std::max(pairs, base));
-        sort_prefix(cand_, pairs, better);
-        sort_prefix(vict_, vict_needed, worse);
+        auto cand = std::span(entries_).first(nc);
+        auto vict = std::span(entries_).last(nv);
+        const size_t pairs = std::min({nc, nv, std::max(cap, saturation)});
+        const size_t vict_needed = no == 0 ? pairs : std::min(nv, std::max(pairs, base));
+        sort_prefix<false>(cand, pairs);
+        sort_prefix<true>(vict, vict_needed);
+        const auto emit = [&](const Entry& c, const Entry& v) {
+            const auto width = (uint32_t) input.experts;
+            swaps.push_back({c.usage - v.usage, (int32_t) (c.id / width), (int32_t) (c.id % width),
+                             (int32_t) (v.id % width), (int32_t) (v.id / width)});
+        };
         // Descending candidates and ascending victims already give nonincreasing gains, in pairing order on ties.
         size_t ranked = 0;
         for (; ranked < pairs; ++ranked) {
-            const Entry& c = cand_[ranked];
-            const Entry& v = vict_[ranked];
+            const Entry& c = cand[ranked];
+            const Entry& v = vict[ranked];
             if (c.usage < v.usage + 1.5f) break;
-            if (ranked < cap) swaps.push_back({c.usage - v.usage, c.layer, c.expert, v.expert, v.layer});
+            if (ranked < cap) emit(c, v);
         }
         if (swaps.size() < base) {
             // When the base share isn't filled, all the main pairs fit. The once pass takes only the colder
             // victims left just after them, in the same order as the main pass.
             const size_t first = swaps.size();
-            const size_t room = std::min({base - first, once_cap, once_.size(), vict_needed - first});
-            sort_prefix(once_, room, better);
+            const size_t room = std::min({base - first, once_cap, no, vict_needed - first});
+            sort_prefix<false>(std::span(once_).first(no), room);
             for (size_t j = 0; j < room; ++j) {
                 const Entry& c = once_[j];
-                const Entry& v = vict_[first + j];
+                const Entry& v = vict[first + j];
                 if (!(v.usage < 1.5f - once_bar) || c.usage < v.usage + once_bar) break;
-                swaps.push_back({c.usage - v.usage, c.layer, c.expert, v.expert, v.layer});
+                emit(c, v);
             }
         }
         return ranked >= saturation;
@@ -159,20 +166,42 @@ public:
     }
 
 private:
-    struct Entry { float usage; int32_t rank, layer, expert; };
-    std::vector<Entry> cand_, vict_, once_;
+    struct Entry { uint64_t key; uint32_t id; float usage; };
+    std::vector<Entry> entries_, once_;
     std::vector<std::pair<float, int32_t>> layer_cand_, layer_vict_;
 
-    static auto key(const Entry& e) { return std::tie(e.rank, e.layer, e.expert); }
+    // Descending finite usage (including negative peer scores), then ascending signed profile rank and flat ID.
+    static Entry entry(float usage, int32_t rank, uint32_t id) {
+        const uint32_t bits = std::bit_cast<uint32_t>(usage == 0.0f ? 0.0f : usage);
+        const uint32_t desc = bits ^ (bits >> 31 ? 0u : 0x7fffffffu);
+        return {((uint64_t) desc << 32) | ((uint32_t) rank ^ 0x80000000u), id, usage};
+    }
     static bool better(const Entry& a, const Entry& b) {
-        return a.usage != b.usage ? a.usage > b.usage : key(a) < key(b);
+        return a.key != b.key ? a.key < b.key : a.id < b.id;
     }
-    static bool worse(const Entry& a, const Entry& b) {
-        return a.usage != b.usage ? a.usage < b.usage : key(a) > key(b);
-    }
-    template <class Compare>
-    static void sort_prefix(std::vector<Entry>& entries, size_t n, Compare compare) {
+    template <bool reverse>
+    static void sort_prefix(std::span<Entry> entries, size_t n) {
         if (n == 0) return;
+        const auto compare = [](const Entry& a, const Entry& b) { return reverse ? better(b, a) : better(a, b); };
+        // Discard whole score buckets before partitioning. Keep all ties in the boundary bucket.
+        if (entries.size() > 4 * n && entries.size() >= 512) {
+            const auto bucket = [](const Entry& e) {
+                const uint64_t key = reverse ? ~e.key : e.key;
+                return key >> 55;
+            };
+            size_t counts[512]{};
+            for (const Entry& e : entries) ++counts[bucket(e)];
+            size_t cutoff = 0, kept = counts[0];
+            while (kept < n) kept += counts[++cutoff];
+            if (kept < entries.size()) {
+                size_t out = 0;
+                for (const Entry e : entries) {
+                    entries[out] = e;
+                    out += bucket(e) <= cutoff;
+                }
+                entries = entries.first(out);
+            }
+        }
         const auto mid = entries.begin() + (std::ptrdiff_t) n;
         if (mid != entries.end()) std::nth_element(entries.begin(), mid, entries.end(), compare);
         std::sort(entries.begin(), mid, compare);
