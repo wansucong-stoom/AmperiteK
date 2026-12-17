@@ -780,6 +780,87 @@ class GpusInPlay(unittest.TestCase):
 class LiveRate(unittest.TestCase):
     """The live tok/s is the rate over the last RATE_WINDOW_S, also at the speeds MTP reaches."""
 
+    def test_continuation_waiting_for_its_slot_is_not_a_second_decoder(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "")
+        engine.batch = 1
+        engine.slot_view = lambda: [{"owner": 2, "held": 0}]
+        engine.queue_depth = lambda: 2
+        engine.prefill_tok_s_mean = 3316.8
+        svc = Service(engine, tok, ChatTemplate.from_file(TEMPLATE))
+        now = time.time()
+        paused = dict(busy=True, thread=1, slot=0, started=now - 900, first_token=now - 850, generated=98306)
+        active = dict(busy=True, thread=2, slot=0, started=now - 12, first_token=now - 10, generated=2000,
+                      max_tokens=4096, phase="answering")
+        queued = dict(busy=True, thread=3, started=now - 5, first_token=None, generated=0, phase="reading the prompt")
+        svc.live_reqs = {1: (paused, [(now - 400, 98306)]), 2: (active, [(now - 1, 1700), (now, 2000)]),
+                         3: (queued, [])}
+        svc.status.update(queued)
+        m = svc.metrics(include_slots=True)
+        self.assertEqual(m["live"]["tok_s"], 300)
+        self.assertEqual(m["live"]["tok_s"], m["slots"][0]["tok_s"])
+        self.assertIsNone(m["live"]["prefill_tok_s_mean"])
+        self.assertEqual((m["live"]["generated"], m["live"]["phase"], len(m["live"]["queue"])),
+                         (2000, "answering", 2))
+        self.assertEqual(svc.telemetry_extra(), {"tok_s": 300, "slot_tok_s": [300], "prefill_tok_s_mean": 0})
+        self.assertAlmostEqual(svc._tok_s_mean(), 200, delta=2)
+        self.assertEqual(svc.live_line(now), "[server] live | s1 tg=2000/4096 200.0t/s | total 200t/s")
+
+        # Even fresh samples must stop contributing when the slot changes hands.
+        engine.slot_view = lambda: [{"owner": 3, "held": 0}]
+        self.assertEqual(svc.metrics()["live"]["state"], "reading")
+        self.assertEqual(svc._tok_s(), 0)
+        self.assertIsNone(svc.live_line(now))
+        engine.slot_view = lambda: [{"owner": None, "held": 0}]
+        self.assertFalse(svc.slot_table()[0][0]["is_processing"])
+        self.assertEqual(svc._tok_s_mean(), 0)
+
+    def test_only_the_reader_reports_prefill_after_a_slot_changes_hands(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "", batch=2)
+        engine.slot_view = lambda: [{"owner": 11, "held": 0}, {"owner": 22, "held": 0}]
+        engine.control_thread = 22
+        engine.progress = (10000, 12000)
+        engine.prefill_tok_s_mean = 1000.0
+        svc = Service(engine, tok, ChatTemplate.from_file(TEMPLATE))
+        now = time.time()
+        first = dict(busy=True, thread=11, prompt_tokens=5000, first_token=None, started=now - 40)
+        resumed = dict(busy=True, thread=22, prompt_tokens=12000, first_token=now - 30, started=now - 31,
+                       passes=1, generated=2000)
+        svc.live_reqs = {11: (first, []), 22: (resumed, [])}
+        m = svc.metrics(include_slots=True)
+        self.assertEqual([s["prefill_done"] for s in m["slots"]], [None, 10000])
+        self.assertEqual((m["live"]["state"], m["live"]["prefill_tok_s_mean"]), ("reading", 1000.0))
+        self.assertIsNone(svc.live_line(now))
+        engine.control_thread = None
+        svc.live_reqs[22][1].extend([(now - 1, 2001), (now, 2151)])
+        resumed["generated"] = 2151
+        self.assertEqual(svc.telemetry_extra(), {"tok_s": 150, "slot_tok_s": [0, 150], "prefill_tok_s_mean": 0})
+
+    def test_parallel_rates_follow_slot_owners_and_preemption(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "", batch=3)
+        engine.slot_view = lambda: [{"owner": i, "held": 0} for i in (3, 1, 2)]
+        engine.info = {"preempted_slots": "1"}
+        svc = Service(engine, tok, ChatTemplate.from_file(TEMPLATE))
+        now = time.time()
+        for i in (1, 2, 3):
+            st = dict(busy=True, thread=i, started=now - 6, first_token=now - 5, generated=i * 100)
+            svc.live_reqs[i] = (st, [(now - 1, i * 80), (now, i * 100)])
+        sample = svc.telemetry_extra()
+        self.assertEqual(sample["slot_tok_s"], [60, 0, 40])
+        self.assertEqual(sample["tok_s"], 100)
+        self.assertEqual(svc.slot_table()[0][1]["state"], "preempted")
+        self.assertNotIn("s2 ", svc.live_line(now))
+        engine.info["preempted_slots"] = "-"
+        self.assertEqual(svc._tok_s(), 120)
+
+    def test_rate_does_not_replay_the_previous_pass(self):
+        now = time.time()
+        s = dict(busy=True, first_token=now - 30, generated=3000)
+        self.assertEqual(Service._rate_of(s, [(now - 10, 3000)]), 0)
+        self.assertEqual(Service._rate_of(s, [(now - 10, 3000), (now, 3001)]), 0)
+
     def test_window_at_high_speed(self):
         # 8 s at 300 tok/s, then 2 s at 150: the window reads ~150, not the 270 mean since the first token
         now = time.time()

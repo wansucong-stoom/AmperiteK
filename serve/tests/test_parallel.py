@@ -475,6 +475,21 @@ class ParallelService(unittest.TestCase):
     def test_budget_matches_the_full_prompt_across_slots(self):
         self._budget_continuation(2, True)
 
+    def test_a_solo_gen_without_a_reserved_slot_still_reports_its_owner(self):
+        self.start(2)
+        stream = self.svc.run(self.svc.tok.encode("hi"), False, None, 32, {}, threading.Event())
+        try:
+            for kind, _ in stream:
+                if kind == "event":
+                    break
+            self.assertFalse(any(self.engine.slot_busy))
+            live = self.get("/metrics")["live"]
+            self.assertEqual((live["state"], live["slots"]["active"], live["queued"]), ("generating", 1, 0))
+            self.assertGreater(live["tok_s"], 0)
+        finally:
+            stream.close()
+        self.assertTrue(all(s["owner"] is None for s in self.engine.slot_view()))
+
     def test_continuation_rejects_a_changed_base_count_and_frees_the_handle(self):
         from serve.engine.errors import EngineError
 

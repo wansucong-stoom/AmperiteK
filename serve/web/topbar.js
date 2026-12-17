@@ -22,6 +22,30 @@ function bestRead(best, reqs) {
   return top ? { tok_s: readRate(top), id: top.id, read_tokens: readOf(top), time: top.time, recent: true } : null;
 }
 
+// With one slot, show its request and timeline together. A replica pool reports only its first replica's slots.
+function slotProgress(data) {
+  const { live, slots, history } = data;
+  if (data.replicas || live?.slots?.total !== 1 || slots?.length !== 1) return;
+  const slot = slots[0];
+  if (history?.slot_tok_s?.length === 1) {
+    const rates = history.slot_tok_s[0], reads = history.prefill_tok_s_mean;
+    history.tok_s = rates;
+    // One slot cannot be reading a prompt and decoding at the same time.
+    if (reads?.length === rates.length) history.prefill_tok_s_mean = reads.map((v, i) => rates[i] > 0 ? 0 : v);
+  }
+  if (live.state !== "generating" && live.state !== "reading") return;
+  // A continuation can be reading its prefix again with a nonzero output count.
+  if (slot.state === "preempted" || (data.engine?.continuous && data.engine.running === 0)) slot.tok_s = 0;
+  const decoding = slot.is_processing && slot.state === "decoding";
+  live.tok_s = decoding ? slot.tok_s : null;
+  if (!slot.is_processing || slot.state !== "prefill" || !slot.prefill_done) live.prefill_tok_s_mean = null;
+  if (!slot.is_processing) return;
+  if (decoding || slot.state === "prefill") live.state = decoding ? "generating" : "reading";
+  live.generated = slot.generated;
+  live.prompt_tokens = slot.prompt_tokens;
+  if (slot.started && live.queued) live.elapsed_s = Math.max(0, Date.now() / 1000 - slot.started);
+}
+
 /* ---- a streamed endpoint (server-sent state or logs): one connection, retried every 2 s, key in the headers, never in the URL ---- */
 function stream(path, receive, status, getKey) {
   let controller = null, retry = null, stopped = false, paused = false;
@@ -294,7 +318,7 @@ const BTBar = (function () {
   // the one state stream for every view: the bar takes each state, then onState(data) hands it to the view on screen (null when
   // the server is locked or offline). Opens it; the returned function opens it again, e.g. once a key is accepted.
   function follow(onState) {
-    const connect = stream(() => "api/state/stream", data => { BTLock.hide(); update(data); if (onState) onState(data); },
+    const connect = stream(() => "api/state/stream", data => { BTLock.hide(); slotProgress(data); update(data); if (onState) onState(data); },
       s => { if (s === "locked" || s === "offline") { if (s === "locked") BTLock.show(!!key()); else BTLock.hide(); update(null, s === "locked"); if (onState) onState(null); } }, key);
     connect();
     return connect;

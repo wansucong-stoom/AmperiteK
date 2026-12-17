@@ -123,6 +123,10 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   };
   out.headline = out.reads.find(realRead).id;
   out.best = bestRead({}, out.reads).id;
+  if (input.snapshot) {
+    slotProgress(input.snapshot);
+    out.snapshot = input.snapshot;
+  }
   out.serverBest = bestRead({ prefill: { id: "s", tok_s: 1 } }, out.reads).id;`, Object.assign(ctx, { input }));
 process.stdout.write(JSON.stringify(ctx.out));
 """
@@ -138,14 +142,28 @@ class MissingFieldsHide(unittest.TestCase):
         self.slot = {**self.svc.slot_table()[0][0], "is_processing": True, "state": "generation", "generated": 10}
         self.gpu = {k: None for k in GPU_KEYS} | {"index": 0, "mem_used": 1, "mem_total": 2, "pcie_gen": 5, "pcie_width": 16}
 
-    def draw(self, slot, gpu):
+    def draw(self, slot, gpu, snapshot=None):
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
             f.write(HARNESS)
         self.addCleanup(os.unlink, f.name)
-        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")], input=json.dumps({"slot": slot, "gpu": gpu, "reqs": []}),
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")],
+                           input=json.dumps({"slot": slot, "gpu": gpu, "reqs": [], "snapshot": snapshot}),
                            capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
+
+    def test_single_slot_chart_uses_the_running_request_and_preserves_real_reads(self):
+        data = {"live": {"slots": {"total": 1}, "state": "generating", "tok_s": 410, "generated": 0,
+                         "prefill_tok_s_mean": 3300},
+                "slots": [{**self.slot, "state": "decoding", "tok_s": 295, "generated": 41000}],
+                "history": {"tok_s": [0, 410], "slot_tok_s": [[0, 295]], "prefill_tok_s_mean": [3300, 3300]}}
+        out = self.draw(self.slot, self.gpu, data)["snapshot"]
+        self.assertEqual((out["live"]["tok_s"], out["live"]["generated"]), (295, 41000))
+        self.assertIsNone(out["live"]["prefill_tok_s_mean"])
+        self.assertEqual(out["history"]["tok_s"], [0, 295])
+        self.assertEqual(out["history"]["prefill_tok_s_mean"], [3300, 0])
+        data["replicas"] = [{"tok_s": 295}, {"tok_s": 115}]
+        self.assertEqual(self.draw(self.slot, self.gpu, data)["snapshot"], data)
 
     def test_the_fields_the_server_sends_draw_and_the_rest_are_left_out(self):
         out = self.draw(self.slot, self.gpu)

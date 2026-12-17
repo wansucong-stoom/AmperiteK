@@ -297,6 +297,7 @@ class ProcessEngine:
     last_err = None                      # an ERR that was the last stdout line
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    control_thread = None                # thread reading the current GEN/BGEN control lines
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
     quit_s = QUIT_S
@@ -1209,6 +1210,8 @@ class ProcessEngine:
         lp = None                                        # the P line of the next T line (logprobs)
         detach_cancel = _attach_wake(cancel, lines)
         detach_stop = _attach_wake(stop_soon, lines)
+        self.progress = self.prefill_tok_s_mean = None
+        self.control_thread = threading.get_ident()
         try:
             while True:
                 if not stopped and stop_soon is not None and stop_soon.is_set() and self._ctl_mode == "solo":
@@ -1299,6 +1302,7 @@ class ProcessEngine:
                     self._ctl_result = ("done", None)
                     return
         finally:
+            self.control_thread = None
             detach_cancel()
             detach_stop()
 
@@ -1559,7 +1563,6 @@ class ProcessEngine:
         goes to the engine once, as a text it tokenizes or as ids, and every run of the request names it by handle."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
-        self.progress = None
         self._reset_read()
         self._reset_windows()
         held, n = self._hold_prompt(ids, embeddings)
@@ -2164,8 +2167,11 @@ class ProcessEngine:
         if not self.batch:
             return []
         with self.slot_cv:
-            return [{"owner": self.slot_thread[b] if self.slot_busy[b] else None, "held": self.slot_held[b]}
+            rows = [{"owner": self.slot_thread[b] if self.slot_busy[b] else None, "held": self.slot_held[b]}
                     for b in range(self.batch)]
+            if self.control_thread is not None and self._ctl_mode == "solo" and not any(self.slot_busy):
+                rows[0]["owner"] = self.control_thread
+            return rows
 
     def _wait_for_ram(self, deadline, cancel, stop_soon):
         """Leave the engine idle for its cache and expert reclamation. Keep the client connected."""

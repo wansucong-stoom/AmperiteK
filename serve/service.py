@@ -8,6 +8,7 @@ import inspect
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
@@ -100,6 +101,19 @@ class RamShort(ValueError):
         self.fields = {"ram_free_mib": free_mib, "state_mib": state_mib, "keep_mib": keep_mib}
         super().__init__(f"RAM: {free_mib} MiB free, {state_mib} MiB of GPU state to hold and "
                          f"{'the ' if floor else ''}{keep_mib} MiB {'floor ' if floor else ''}to keep")
+
+
+@dataclass
+class _SlotSnapshot:
+    """One ownership and rate sample for a status response or a log line."""
+    stats: dict
+    view: list[dict] | None
+    by_slot: dict[int, dict]
+    queue: list[dict]
+    preempted: set[int]
+    decoding: dict[int, dict]
+    reading: set[int]
+    rates: list[float]
 
 
 class Service:
@@ -1020,44 +1034,39 @@ class Service:
 
     def telemetry_extra(self) -> dict:
         """This model's speeds, for the hardware sampler behind GET /metrics."""
-        return {"tok_s": self._tok_s(), "prefill_tok_s_mean": self._prefill_tok_s_mean(),
-                "slot_tok_s": [r["tok_s"] for r in self.slot_table()[0]]}
+        snap = self._slot_snapshot()
+        return {"tok_s": self._tok_s(snap), "prefill_tok_s_mean": self._prefill_tok_s_mean(snap),
+                "slot_tok_s": [round(v, 1) for v in snap.rates]}
 
-    def _tok_s(self):
-        """tok/s over the last RATE_WINDOW_S (summed over parallel requests); 0.0 when idle."""
-        with self.status_lock:
-            many = [(dict(st), list(rt)) for st, rt in self.live_reqs.values()]
-        if many:
-            return sum(self._rate_of(st, rt) for st, rt in many)
-        with self.status_lock:
-            s = dict(self.status)
-            rate = list(self.rate)
-        return self._rate_of(s, rate)
+    def _tok_s(self, snap=None):
+        """Sum before rounding, over slots from the same sample."""
+        return sum((snap or self._slot_snapshot()).rates)
 
     @staticmethod
-    def _rate_of(s, rate):
-        if not s.get("busy") or not s.get("first_token"):
+    def _rate_of(s, rate, now=None):
+        if not s.get("busy") or not s.get("first_token") or not s.get("generated"):
             return 0.0
-        now = time.time()
+        if now is None:
+            now = time.time()
         newest = rate[-1] if rate else None
         oldest = next(((t, g) for t, g in rate if now - t <= RATE_WINDOW_S), None)
         if newest and oldest and newest[0] - oldest[0] >= RATE_MIN_SPAN_S:
             return max(0.0, (newest[1] - oldest[1]) / (newest[0] - oldest[0]))
+        # Do not seed a new window with the count from a pass that stopped sampling.
+        if rate and now - s["first_token"] >= RATE_WINDOW_S:
+            return 0.0
         return s["generated"] / max(RATE_MIN_SPAN_S, now - s["first_token"])
 
-    def _tok_s_mean(self):
-        """Mean tok/s since the first token."""
-        with self.status_lock:
-            many = [dict(st) for st, _ in self.live_reqs.values()] or [dict(self.status)]
-        return sum(s["generated"] / max(1e-6, time.time() - s["first_token"]) for s in many
-                   if s.get("busy") and s.get("first_token"))
+    def _tok_s_mean(self, snap=None):
+        """Mean since the first token, for the slots currently decoding."""
+        snap = snap or self._slot_snapshot()
+        now = time.time()
+        return sum(s["generated"] / max(1e-6, now - s["first_token"]) for s in snap.decoding.values())
 
-    def _prefill_tok_s_mean(self):
+    def _prefill_tok_s_mean(self, snap=None):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
-        with self.status_lock:
-            many = [st for st, _ in self.live_reqs.values()] or [self.status]
-            reading = any(s.get("busy") and s.get("first_token") is None for s in many)
-        return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
+        snap = snap or self._slot_snapshot()
+        return getattr(self.engine, "prefill_tok_s_mean", None) if snap.reading else 0.0
 
     def slot_stats(self) -> dict:
         """Request slots: how many exist, how many requests run in them, and how many wait for one."""
@@ -1076,58 +1085,70 @@ class Service:
         view = view() if callable(view) else None
         return view if isinstance(view, list) and len(view) == total else None
 
-    def slot_table(self) -> tuple[list[dict], list[dict]]:
-        """Per-slot rows and the waiting requests. Row N is the engine's slot N when the engine says which request
-        runs where (an idle row then shows what its slot holds for the next turn); otherwise the oldest running
-        requests take the rows, each keeping its row until it ends. The rest of the live requests wait for
-        admission."""
+    def _slot_snapshot(self, now=None) -> _SlotSnapshot:
+        """A continuation stays live between passes but contributes only while it owns a slot."""
         base = self.slot_stats()
         total, active = base["total"], base["active"]
-        now = time.time()
         view = self._engine_slots(total)
         owners = {v["owner"]: b for b, v in enumerate(view or []) if v["owner"] is not None}
+        info = getattr(self.engine, "info", {}) or {}
+        pre = str(info.get("preempted_slots") or "")
+        preempted = {int(x) for x in pre.split(",") if x.strip().isdigit()}
         with self.status_lock:
-            if self.live_reqs:
-                live = [st for st, _ in self.live_reqs.values()]
-                rates = {id(st): list(rt) for st, rt in self.live_reqs.values()}
-            else:
-                live = [self.status] if self.status.get("busy") else []
-                rates = {id(self.status): list(self.rate)}
-            live.sort(key=lambda st: st.get("started") or 0)
-            if owners:                                  # a request in no slot waits for one
+            if now is None:
+                now = time.time()
+            reqs = self.live_reqs.values() or [(self.status, self.rate)]
+            samples = {id(st): rt for st, rt in reqs}
+            live = sorted((st for st, _ in reqs if st.get("busy")), key=lambda st: st.get("started") or 0)
+            if view is not None:                         # even an all-idle view is authoritative
                 running = [st for st in live if st.get("thread") in owners]
                 waiting = [st for st in live if st.get("thread") not in owners]
                 for st in running:
                     st["slot"] = owners[st["thread"]]
+                base.update(active=len(running), queue_depth=len(waiting) + int(self.status.get("queued") or 0))
             else:
                 running, waiting = live[:active], live[active:]
-            taken = {st["slot"] for st in running if st.get("slot") is not None and st["slot"] < total}
-            for st in running:
-                if st.get("slot") is None or st["slot"] >= total:
-                    st["slot"] = next((i for i in range(total) if i not in taken), None)
-                    taken.add(st["slot"])
-            by_slot = {st["slot"]: (dict(st), rates.get(id(st), [])) for st in running}
+                taken = {st["slot"] for st in running if st.get("slot") is not None and st["slot"] < total}
+                for st in running:
+                    if st.get("slot") is None or st["slot"] >= total:
+                        st["slot"] = next(i for i in range(total) if i not in taken)
+                        taken.add(st["slot"])
+            by_slot = {st["slot"]: dict(st) for st in running}
+            windows = {st["slot"]: list(samples[id(st)] or ()) for st in running}
             queue = [{"api": st.get("api"), "model": st.get("model"), "prompt_tokens": st.get("prompt_tokens"),
                       "waited_s": round(now - (st.get("started") or now), 1)}
                      for st in waiting + sorted(self.waiting.values(), key=lambda w: w["started"])]
+        decoding = {i: st for i, st in by_slot.items() if i not in preempted and st.get("first_token") is not None
+                    and (not st.get("passes") or windows[i])}
+        reading = by_slot.keys() - decoding.keys() - preempted
+        if view is not None and hasattr(self.engine, "control_thread"):
+            # Only one admission owns the prompt progress lines, even with several reserved slots.
+            owner = self.engine.control_thread
+            reading.intersection_update([owners[owner]] if owner in owners else [])
+        rates = [0.0] * total
+        for i, st in decoding.items():
+            rates[i] = self._rate_of(st, windows[i], now)
+        return _SlotSnapshot(base, view, by_slot, queue, preempted, decoding, reading, rates)
+
+    def slot_table(self, snap=None) -> tuple[list[dict], list[dict]]:
+        """The engine's slots, including the context each idle slot holds, and requests waiting for admission."""
+        snap = snap or self._slot_snapshot()
+        total, view, by_slot = snap.stats["total"], snap.view, snap.by_slot
+        with self.status_lock:
             last = {k: dict(v) for k, v in self.slot_last.items()}
-        reading = [i for i, (st, _) in by_slot.items() if st.get("first_token") is None]
-        pre = str((getattr(self.engine, "info", {}) or {}).get("preempted_slots") or "")
-        preempted = {int(x) for x in pre.split(",") if x.strip().isdigit()}
-        progress = getattr(self.engine, "progress", None)
-        console = getattr(self.engine, "console", None)
-        with self.status_lock:      # each slot's last request's start, for an idle slot's console figures
             last_start = {}
             for r in self.history:
                 if r.get("slot") is not None:
                     last_start[r["slot"]] = r["time"]
+        progress = getattr(self.engine, "progress", None)
+        console = getattr(self.engine, "console", None)
         rows = []
         for i in range(total):
             held = dict(last.get(i, {}))
             bd = (getattr(self.engine, "slot_drafts", None) or {}).get(i)
             if bd and bd[2] >= held.get("at", 0):      # a batch slot's own counts, when newer than a solo request's
                 held.update(accepted=bd[0], offered=bd[1])
-            cons = console.slot(i, by_slot[i][0].get("started") if i in by_slot else last_start.get(i)) \
+            cons = console.slot(i, by_slot[i].get("started") if i in by_slot else last_start.get(i)) \
                 if console is not None else {"accept_pos": None, "accept_hist": None, "hit": None}
             row = {"id": i, "n_ctx": self.engine.max_context, "is_processing": i in by_slot, "state": "idle",
                    "api": None, "model": None, "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0,
@@ -1140,15 +1161,15 @@ class Service:
             if view:
                 row["ctx_used"] = view[i]["held"]
             if i in by_slot:
-                st, rate = by_slot[i]
+                st = by_slot[i]
                 prompt, gen = int(st.get("prompt_tokens") or 0), int(st.get("generated") or 0)
-                decoding = st.get("first_token") is not None
-                done = prompt if decoding else (min(progress[0], prompt) if progress and reading == [i] else None)
+                decoding = i in snap.decoding
+                done = prompt if decoding else (min(progress[0], prompt) if progress and snap.reading == {i} else None)
                 # the finished passes' windows (the engine's own) and the run in progress (counted from its BT lines)
                 windows = (st.get("windows") or 0) + (st.get("run_windows") or 0)
                 win_tokens = (st.get("window_tokens") or 0) + (st.get("run_tokens") or 0)
                 row.update(state="decoding" if decoding else "prefill", api=st.get("api"), model=st.get("model"),
-                           tok_s=round(self._rate_of(st, rate), 1), generated=gen, max_tokens=st.get("max_tokens"),
+                           tok_s=round(snap.rates[i], 1), generated=gen, max_tokens=st.get("max_tokens"),
                            prompt_tokens=prompt, prefill_done=done, ctx_used=prompt + gen, reused=st.get("reused"),
                            ttft_s=round(st["first_token"] - st["started"], 2) if decoding and st.get("started")
                            else None,
@@ -1157,10 +1178,10 @@ class Service:
                            # a running request's own drafts (the engine's XSLOT counts), none before its first window
                            drafts_offered=row.get("drafts_offered") if console is None or "drafts_offered" in cons else None,
                            drafts_accepted=row.get("drafts_accepted") if console is None or "drafts_accepted" in cons else None)
-            if i in preempted:                          # its cells wait in RAM for the KV pool's room
+            if i in snap.preempted:                     # its cells wait in RAM for the KV pool's room
                 row["state"] = "preempted"
             rows.append(row)
-        return rows, queue
+        return rows, snap.queue
 
     def prompt_progress(self, n_prompt: int | None) -> dict | None:
         """llama.cpp's `prompt_progress` for the request this thread runs: {total, cache, processed, time_ms}, where
@@ -1180,12 +1201,10 @@ class Service:
     def metrics(self, include_slots: bool = False) -> dict:
         """GET /metrics: engine facts, live state, recent requests, hardware and speed history."""
         account = self.accounting
+        snap = self._slot_snapshot()
+        # Prefer a decoder over a newer request still reading or queued.
+        s = next(reversed((snap.decoding or snap.by_slot).values()), {})
         with self.status_lock:
-            s = dict(self.status)
-            if self.live_reqs:                          # parallel: the newest request
-                s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
-            # parallel: generating while any slot decodes, though the newest request may still wait or read
-            decoding = any(st.get("first_token") is not None for st, _ in self.live_reqs.values())
             hist = list(self.history)
             totals = {"since": int(account.started_at), "requests": account.requests_done, **account.totals}
             from serve.totals import totals_with_cost
@@ -1194,25 +1213,25 @@ class Service:
         busy = bool(s.get("busy"))
         if self.loading:
             state = "loading"
-        elif busy and s.get("first_token") is None and not decoding:
-            state = "reading"
-        elif busy:
+        elif snap.decoding:
             state = "generating"
+        elif busy:
+            state = "reading"
         elif not self.loaded():
             state = "unloaded"
         elif getattr(self.engine, "asleep", False) is True:
             state = "asleep"
         else:
             state = "idle"
-        slots = self.slot_stats()
-        rows, queue = self.slot_table()
+        slots = snap.stats
+        rows, queue = self.slot_table(snap)
         live = {"state": state, "load": self.load_progress(), "queued": slots["queue_depth"], "slots": slots, "queue": queue,
                 "prompt_tokens": s.get("prompt_tokens") if busy else None,
                 "generated": s.get("generated") if busy else None,
                 "elapsed_s": round(time.time() - s["started"], 1) if busy and s.get("started") else None,
-                "tok_s": round(self._tok_s(), 1) if state == "generating" else None,
+                "tok_s": round(self._tok_s(snap), 1) if state == "generating" else None,
                 "phase": s.get("phase") if busy else None,
-                "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if busy else None}
+                "prefill_tok_s_mean": self._prefill_tok_s_mean(snap) if snap.reading else None}
         info = dict(getattr(self.engine, "info", {}) or {})
         experts_total = info.get("spill_total")          # every routed (layer, expert) pair, on the SSD or not
         spill = spill_of(info)
@@ -1656,23 +1675,16 @@ class Service:
         return st["slot"]
 
     def live_line(self, now: float) -> str | None:
-        """One line for every request that is generating; None when none is."""
-        with self.status_lock:
-            reqs = [st for st, _ in self.live_reqs.values()] or ([self.status] if self.status.get("busy") else [])
-            rows = []
-            for st in sorted(reqs, key=lambda x: x.get("started") or 0):
-                if not st.get("busy") or st.get("first_token") is None:
-                    continue
-                slot = self._slot_of(st)
-                rows.append((-1 if slot is None else slot, dict(st)))
+        """One entry per decoding slot, in slot order."""
+        rows = self._slot_snapshot(now).decoding
         if not rows:
             return None
         parts, total = [], 0.0
-        for slot, st in sorted(rows, key=lambda r: r[0]):
+        for slot, st in sorted(rows.items()):
             seen = now - st["first_token"]
             rate = st["generated"] / seen if seen >= LIVE_MIN_S else None   # too soon after the first token for a rate
             total += rate or 0.0
-            parts.append(f"{slot_tag(None if slot < 0 else slot)} tg={st['generated']}/{st.get('max_tokens')}"
+            parts.append(f"{slot_tag(slot)} tg={st['generated']}/{st.get('max_tokens')}"
                          + (f" {rate:.1f}t/s" if rate is not None else ""))
         return "[server] live | " + " | ".join(parts) + f" | total {total:.0f}t/s"
 
@@ -1684,6 +1696,10 @@ class Service:
         if now - last_print < (READ_PRINT_EVERY if s.get("first_token") is None else every):
             return last_print
         if s.get("first_token") is None:
+            if getattr(self.engine, "batch", 0):
+                snap = self._slot_snapshot(now)
+                if not any(snap.by_slot[i].get("thread") == s.get("thread") for i in snap.reading):
+                    return now                          # a queue heartbeat is not prompt progress
             with self.status_lock:
                 cur = st if st is not None else self.status
                 slot = self._slot_of(cur)
@@ -2318,6 +2334,8 @@ class Service:
                             elif sampling and GPROMPT_KEY in sampling:
                                 sampling = {k: v for k, v in sampling.items() if k != GPROMPT_KEY}
                         quoted = False                  # one continuation per marker, not one per pass
+                        with self.status_lock:
+                            rate.clear()                # the next pass starts with a fresh prompt read
                     if cancel.is_set():
                         finish = "cancel"
                     elif finish == "length" and n < max_new and self.stopping.is_set():
