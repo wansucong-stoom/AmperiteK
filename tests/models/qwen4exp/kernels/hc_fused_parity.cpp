@@ -46,6 +46,21 @@ static uint16_t bf16(float x) {
     return (uint16_t) ((u + 0x7fff + ((u >> 16) & 1)) >> 16);
 }
 
+// Dequantize the installed weights once, without rounding the products back to bf16.
+static std::vector<double> hc_matrix(const uint16_t* key) {
+    K::Hc8View w;
+    if (!K::hc8_view(key, w)) std::abort();
+    std::vector<int8_t> q((size_t) w.rows * w.cols);
+    std::vector<__half> sc((size_t) w.rows * w.srow);
+    if (cudaMemcpy(q.data(), w.q, q.size(), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(sc.data(), w.s, sc.size() * 2, cudaMemcpyDeviceToHost) != cudaSuccess) std::abort();
+    std::vector<double> ret(q.size());
+    for (int r = 0; r < w.rows; ++r)
+        for (int i = 0; i < w.cols; ++i)
+            ret[(size_t) r * w.cols + i] = q[(size_t) r * w.cols + i] * (double) __half2float(sc[r * w.srow + i / 32]);
+    return ret;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     // hc_fused_parity [ITERS [T_LO [T_HI]]] [--tol] [--stamp-reps N] [--block T:K,...]
@@ -192,7 +207,7 @@ int main(int argc, char** argv) {
     cudaEventCreate(&e1);
 
     // f = 0: the reference kernels; f = 1: the fused read
-    auto run = [&](int f, int T, bool apply, bool inject, bool router) {
+    auto run = [&](int f, int T, bool apply, bool inject, bool router, void* xq = nullptr) {
         Out& x = o[f];
 
         K::PdlScope ps(true);
@@ -208,7 +223,7 @@ int main(int argc, char** argv) {
             K::fused_gr_read_multi(a, T, x.xn, s);
             if (router) {
                 K::bf16_gemv_fp32_mmvf_multi(x.mix, N, dwr, x.logits, NE, N, NE, T, s);
-                K::native_router_multi(x.logits, x.ids, x.w, T, 512, 10, s);
+                K::native_router_multi(x.logits, x.ids, x.w, T, NE, KT, s);
             }
         } else {
             K::HcFusedArgs a;
@@ -217,6 +232,7 @@ int main(int argc, char** argv) {
             a.T = T; a.R = x.R; a.R_out = x.R; a.apply = apply; a.bo_prev = dbo; a.inj_prev = dinj;
             a.w_norm = dwn; a.w_down = w.wd; a.w_up = w.wu; a.w_inject = inject ? w.wi : nullptr;
             a.lo = x.lo; a.rs = x.rs; a.inject_out = x.io; a.mixed = x.mix; a.xn = x.xn;
+            a.xq = xq;
             if (router) { a.w_router = w.wr; a.logits = x.logits; a.ids = x.ids; a.weights = x.w; }
             K::hc_fused_read(a, s);
         }
@@ -258,6 +274,54 @@ int main(int argc, char** argv) {
     };
 
     int failures = 0;
+    const auto down = hc_matrix(dwd), up = hc_matrix(dwu), inject_w = hc_matrix(dwi);
+    auto cpu_check = [&](const std::vector<float>& y, int T) {
+        double mx = 0, mr = 0;
+        auto check = [&](double ref, float got) {
+            const double err = std::fabs(ref - got);
+            if (!std::isfinite(got) || err > 1.e-5 * (1. + std::fabs(ref))) ++failures;
+            mx = std::max(mx, err);
+            mr = std::max(mr, err / std::max(1.e-12, std::fabs(ref)));
+        };
+        auto dot = [](const double* a, const double* b, int n) {
+            double s = 0;
+            for (int i = 0; i < n; ++i) s += a[i] * b[i];
+            return s;
+        };
+        const auto sigmoid = [](double x) { return 1. / (1. + std::exp(-x)); };
+        std::vector<double> x(D), lo(LR);
+        for (int t = 0; t < T; ++t) {
+            for (int c = 0; c < HC; ++c) {
+                const double g = 2. * sigmoid((double) inj[t * HC + c] / HC);
+                double ss = 0.;
+                for (int i = 0; i < N; ++i) {
+                    const int d = c * N + i;
+                    x[d] = R[t * D + d] + g * bo[t * N + i];
+                    check(x[d], y[t * D + d]);
+                    ss += x[d] * x[d];
+                }
+                const double rs = 1. / std::sqrt(ss / N + 1.e-6);
+                check(rs, y[T * (D + LR) + t * HC + c]);
+                for (int d = c * N; d < (c + 1) * N; ++d) x[d] *= wn[d] * rs;
+            }
+            for (int j = 0; j < LR; ++j) {
+                const double a = dot(x.data(), down.data() + j * D, D) / HC;
+                lo[j] = a * sigmoid(a);
+                check(lo[j], y[T * D + t * LR + j]);
+            }
+            for (int c = 0; c < HC; ++c)
+                check(dot(x.data(), inject_w.data() + c * D, D), y[T * (D + LR + HC) + t * HC + c]);
+            for (int i = 0; i < N; ++i) {
+                double s = 0.;
+                for (int c = 0; c < HC; ++c) {
+                    const int d = c * N + i;
+                    s += x[d] * sigmoid(dot(lo.data(), up.data() + d * LR, LR));
+                }
+                check(s / HC, y[T * (D + LR + 2 * HC) + t * N + i]);
+            }
+        }
+        std::printf("hc_fused_parity: T %d vs double max abs %.3e rel %.3e\n", T, mx, mr);
+    };
     // --tol (a path that is not bitwise): per output the max |diff| against the plain kernels (and relative to the
     // largest |value|), routed experts that differ, and - bit for bit - each token's outputs against the same token in a
     // window of t_hi tokens
@@ -276,6 +340,7 @@ int main(int argc, char** argv) {
                     }
                     v[f] = fetch(f, T);
                 }
+                if (mode == 0 && apply) cpu_check(v[1], T);
                 // repeated launches (the counters must come back to zero) give the same bits
                 reset(1);
                 for (int i = 0; i < 3; ++i) {
@@ -291,6 +356,7 @@ int main(int argc, char** argv) {
                         const int pt = part_of(i, T);
                         if ((!inject && pt == 3) || (!router && pt >= 5) || pt == 7) continue;
                         const double d = std::fabs((double) v[0][i] - (double) v[1][i]);
+                        if (!std::isfinite(d)) ++failures;
                         mx[pt] = std::max(mx[pt], d); sum[pt] += d; ++cnt[pt];
                         ref[pt] = std::max(ref[pt], (double) std::fabs(v[0][i]));
                     }
@@ -329,6 +395,52 @@ int main(int argc, char** argv) {
                 }
             }
         }
+    // The router-free read also produces the same residual, low-rank, norm, inject and mixed rows.
+    for (int T = t_lo; T <= t_hi; ++T) {
+        reset(1);
+        run(1, T, true, true, false);
+        if (cudaStreamSynchronize(s) != cudaSuccess) return 1;
+        const auto v = fetch(1, T);
+        if (std::memcmp(v.data(), by_t[T].data(), (size_t) T * (D + LR + HC * 2 + N) * 4)) {
+            std::printf("T %d: read differs from read+router\n", T);
+            ++failures;
+        }
+    }
+    if (N == 2048) {
+        // Repeating a pair preserves a one-ulp difference between rounding x*x and y*y
+        // through the norm reduction. A random row usually loses it in the warp sum.
+        std::vector<float> sensitive(R.size());
+        for (size_t i = 0; i < sensitive.size(); i += 4) {
+            const bool swap = ((i / N) & 1) != 0;
+            sensitive[i + swap] = 0.1290651559829712f;
+            sensitive[i + !swap] = 0.1220732182264328f;
+        }
+        void *inline_q = nullptr, *native_q = nullptr;
+        const size_t bytes = K::native_q8_1_bytes(N, TM);
+        if (cudaMalloc(&inline_q, bytes) != cudaSuccess || cudaMalloc(&native_q, bytes) != cudaSuccess) return 1;
+        for (int T = t_lo; T <= t_hi; ++T) {
+            const size_t n = K::native_q8_1_bytes(N, T);
+            std::vector<uint8_t> qa(n), qb(n);
+            std::vector<float> rows[2];
+            for (int r = 0; r < 2; ++r) {
+                reset(1);
+                if (cudaMemcpy(o[1].R, sensitive.data(), (size_t) T * D * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+                    return 1;
+                run(1, T, false, true, r != 0, r ? nullptr : inline_q);
+                if (r) K::native_quantize_q8_1(o[1].mix, native_q, N, T, s);
+                if (cudaStreamSynchronize(s) != cudaSuccess) return 1;
+                rows[r] = fetch(1, T);
+            }
+            if (cudaMemcpy(qa.data(), inline_q, n, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(qb.data(), native_q, n, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
+            if (std::memcmp(rows[0].data(), rows[1].data(), (size_t) T * (D + LR + 2 * HC + N) * 4) || qa != qb) {
+                std::printf("T %d: norm rounding or inline q8_1 differs from routed reference\n", T);
+                ++failures;
+            }
+        }
+        cudaFree(inline_q);
+        cudaFree(native_q);
+    }
     if (!by_t[t_hi].empty()) {   // token k of a window of T against token k of the widest window
         int bad = 0;
         const int TH = t_hi;
@@ -661,14 +773,27 @@ int main(int argc, char** argv) {
                 cold[f] = 1e3 * tot / ci;
                 if (f == 1 && rot) {   // back to back over the weight sets: each read's matrices are out of L2
                     for (int i = 0; i < 2 * rot; ++i) { wcur = i % rot; run(1, T, true, true, router); }
-                    cudaEventRecord(e0, s);
-                    for (int i = 0; i < iters; ++i) { wcur = i % rot; run(1, T, true, true, router); }
-                    cudaEventRecord(e1, s);
-                    cudaEventSynchronize(e1);
-                    cudaEventElapsedTime(&ms, e0, e1);
+                    cudaGraph_t graph;
+                    cudaGraphExec_t exec;
+                    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return 1;
+                    for (int i = 0; i < rot; ++i) { wcur = i; run(1, T, true, true, router); }
+                    if (cudaStreamEndCapture(s, &graph) != cudaSuccess ||
+                        cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) return 1;
+                    std::array<float, 21> samples{};
+                    for (int i = -4; i < (int) samples.size(); ++i) {
+                        cudaEventRecord(e0, s);
+                        if (cudaGraphLaunch(exec, s) != cudaSuccess) return 1;
+                        cudaEventRecord(e1, s);
+                        if (cudaEventSynchronize(e1) != cudaSuccess || cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) return 1;
+                        if (i >= 0) samples[i] = ms;
+                    }
+                    cudaGraphExecDestroy(exec);
+                    cudaGraphDestroy(graph);
+                    std::sort(samples.begin(), samples.end());
+                    const double us = 1e3 * samples[samples.size() / 2] / rot;
                     wcur = -1;
-                    std::printf("T %d %-12s | rotating over %d weight sets: fused %6.1f us (%5.0f GB/s)\n", T,
-                                router ? "read+router" : "read", rot, 1e3 * ms / iters, bytes_f / (1e3 * ms / iters) / 1e3);
+                    std::printf("T %d %-12s | rotating over %d weight sets: graph %6.1f us (%5.0f GB/s)\n", T,
+                                router ? "read+router" : "read", rot, us, bytes_f / us / 1e3);
                 }
             }
             std::printf("T %d %-12s | hot: old %6.1f us  fused %6.1f us (%5.0f GB/s) | cold: old %6.1f us  fused %6.1f us "

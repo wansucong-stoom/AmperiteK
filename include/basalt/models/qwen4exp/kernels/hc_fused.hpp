@@ -1,4 +1,4 @@
-// include/basalt/models/qwen4exp/kernels/hc_fused.hpp - the hyper-connection read of a verify window as ONE kernel.
+// include/basalt/models/qwen4exp/kernels/hc_fused.hpp - the hyper-connection read of a verify window.
 //
 // The same operations as fused_gr_read_multi (and, optionally, the router after it), on the matrices' 8-bit copies:
 //
@@ -9,7 +9,9 @@
 //   logits = w_router . mixed,  (ids, weights) = top-10 of softmax(logits)   (when w_router)
 //   gate_sh = sigmoid(w_gate_sh . mixed)                                       (when w_gate_sh)
 //
-// One CTA per SM; the work is a queue of items in dependency order, handed on through counters in global memory
+// A 2048-wide read without a router or debug stamps uses ordered grids for half-stream partials and fixed up slices.
+// Above four tokens a middle grid packs the low-rank rows once for all slices.
+// Otherwise one CTA per SM; the work is a queue of items in dependency order, handed on through counters in global memory
 // instead of kernel boundaries: 88 down items (the matrices' 8-bit rows over half-streams of the stream rows, each
 // forming R' and x itself), one up item per remaining CTA (its slice of w_up copied into shared memory), 81 router
 // items and the top-10 item.  A CTA claims items in order and waits only on earlier items, so the
