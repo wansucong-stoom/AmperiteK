@@ -490,6 +490,129 @@ __global__ void __launch_bounds__(4 * S) rec_kernel(const DecRecArgs a, int T) {
     rec_block<MAXT, NJ, false>(a, T, blockIdx.x, rank, sm.g[rank], sm.wab);
 }
 
+// The four column groups share one convolution per head. Alternate the kv
+// reductions so each output and the next token's kv can progress together.
+template<int M>
+struct ChainSmem {
+    uint4 wab[2][256];
+    float x[3][M][S], part[2][M][RG];
+    float g[M], b[M];
+    float kv[2][RG][S], out[M][RG][S], squares[M][RG];
+};
+
+template<int M>
+__device__ __forceinline__ void chain_head(const DecRecArgs& a, int T, int head, ChainSmem<M>& sm) {
+    constexpr int HK = 16, HV = 32, C = (2 * HK + HV) * S, ZV = HV * S;
+    const int id = threadIdx.x, rank = id / S, tid = id % S, rg = tid / 32, lane = tid % 32;
+    const int col = rank * 32 + lane;
+    const int ch = (rank == 2 ? 2 * HK + head : rank * HK + head % HK) * S + tid;
+    const auto* gates = id < 256 ? a.w_alpha : a.w_beta;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
+                 "r"((uint32_t)__cvta_generic_to_shared(&sm.wab[id / 256][id % 256])),
+                 "l"(gates + head * 2048 + (id % 256) * 8) : "memory");
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    float state[RPG];
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) state[r] = a.state[(rg * RPG + r) * ZV + head * S + col];
+    float hist[3], w[4], raw[M], v[M];
+    if (rank < 3) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) hist[i] = a.state[S * ZV + ch * 3 + i];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) w[i] = a.conv_w[ch * 4 + i];
+#pragma unroll
+        for (int t = 0; t < M; ++t) raw[t] = t < T ? a.qkv[t * C + ch] : 0.f;
+    }
+    const int gt = (3 - rank) * RG + rg;
+    const float dt = a.dt[head], sa = a.ssm_a[head];
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
+    if (gt < T) {
+        float alpha, beta;
+        ab_pair<8>(a, sm.wab, gt, lane, dt, sa, alpha, beta);
+        if (lane == 0) {
+            a.gate[gt * HV + head] = sm.g[gt] = alpha;
+            a.beta[gt * HV + head] = sm.b[gt] = beta;
+        }
+    }
+    if (rank < 3) {
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            if (t >= T) break;
+            v[t] = conv_silu<M>(hist, w, raw, t);
+            if (rank < 2) {
+                const float part = sq32(v[t]);
+                if (!lane) sm.part[rank][t][rg] = part;
+            }
+        }
+        if (rank < 2) rec_sync<false, true>(rank);
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            if (t >= T) break;
+            if (rank < 2) {
+                const auto* p = sm.part[rank][t];
+                v[t] *= rsqrtf((p[0] + p[1] + p[2] + p[3]) + a.eps);
+            }
+            sm.x[rank][t][tid] = v[t];
+            if (rank == 2 || head < HK) a.h[t * C + ch] = v[t];
+        }
+    }
+    __syncthreads();
+    float kv = 0.f;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) kv = fmaf(state[r], sm.x[1][0][rg * RPG + r], kv);
+    for (int t = 0; t < T; ++t) {
+        auto& p = sm.kv[t & 1];
+        p[rg][col] = kv;
+        const float g = __expf(sm.g[t]);
+        rec_sync<false, true>(rank);
+        const float dot = p[0][col] + p[1][col] + p[2][col] + p[3][col];
+        const float delta = (sm.x[2][t][col] - g * dot) * sm.b[t];
+        const int next = t + 1 < T ? t + 1 : t;
+        float o = 0.f;
+        kv = 0.f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            const int row = rg * RPG + r;
+            state[r] = fmaf(g, state[r], sm.x[1][t][row] * delta);
+            o = fmaf(state[r], sm.x[0][t][row], o);
+            kv = fmaf(state[r], sm.x[1][next][row], kv);
+        }
+        sm.out[t][rg][col] = o;
+    }
+    rec_sync<false, true>(rank);
+    // Each warp owns one token per group. Index its register pairs by the
+    // group, not by a quotient of the runtime token number.
+    constexpr int tiles = (M + RG - 1) / RG;
+    float oc[tiles], z[tiles];
+#pragma unroll
+    for (int i = 0; i < tiles; ++i) {
+        const int t = rg + i * RG;
+        if (t >= T) continue;
+        const auto& p = sm.out[t];
+        const float value = (p[0][col] + p[1][col] + p[2][col] + p[3][col]) * rsqrtf(float(S));
+        oc[i] = value;
+        z[i] = a.z[t * ZV + head * S + col];
+        const float ss = sq32(value);
+        if (!lane) sm.squares[t][rank] = ss;
+    }
+    const float gamma = a.gamma[col];
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < tiles; ++i) {
+        const int t = rg + i * RG;
+        if (t >= T) continue;
+        const float* p = sm.squares[t];
+        norm_q8(a, t, head, HV, rank, lane, oc[i], p[0] + p[1] + p[2] + p[3], gamma, z[i]);
+    }
+}
+
+template<int M>
+__global__ void __launch_bounds__(4 * S) rec_chain_kernel(const __grid_constant__ DecRecArgs a, int T) {
+    __shared__ ChainSmem<M> sm;
+    chain_head(a, T, blockIdx.x, sm);
+}
+
 template<int MAXT, int NJ>
 __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T) {
     __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
@@ -863,7 +986,11 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const dim3 grid((unsigned) mapped_heads(a));
     const cudaStream_t s = (cudaStream_t) stream;
     bool fit = true;
-    by_width<RecK>(a.n_embd, n_tok, [&](auto k) { fit = launch_groups(k, grid, s, a, n_tok); });
+    if (a.n_embd == 2048 && a.h_v == 32 && a.h_k == 16 && a.C == 8192 && n_tok <= 8 &&
+        !a.nk && !a.tree_parent && !a.state_out && !a.qkv_out && !a.stamps) {
+        if (n_tok <= 4) rec_chain_kernel<4><<<grid, 4 * S, 0, s>>>(a, n_tok);
+        else rec_chain_kernel<8><<<grid, 4 * S, 0, s>>>(a, n_tok);
+    } else by_width<RecK>(a.n_embd, n_tok, [&](auto k) { fit = launch_groups(k, grid, s, a, n_tok); });
     if (!fit) {   // the split kernel and the norm, the same bits
         if (!a.o) { basalt::log::error("basalt", "dec_gdn_rec: %d rows of width %d need a.o", n_tok, a.n_embd); std::exit(1); }
         dec_gdn_rec_split(a, n_tok, stream);
