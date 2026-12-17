@@ -24,8 +24,8 @@ concurrency:
   group: close-inactive
   cancel-in-progress: false
 
-# Set as repository variables (Settings > Secrets and variables > Actions > Variables). Scheduled runs only log what they
-# would close unless CLOSE_INACTIVE_DRY_RUN is "false"; a missing or non-positive day count fails the run.
+# Set as repository variables (Settings > Secrets and variables > Actions > Variables). Unconfigured repositories skip
+# the sweep. Scheduled runs only log what they would close unless CLOSE_INACTIVE_DRY_RUN is "false".
 env:
   INACTIVE_DAYS: ${{ vars.CLOSE_INACTIVE_DAYS }}
   STALE_DAYS: ${{ vars.CLOSE_STALE_DAYS }}
@@ -42,19 +42,28 @@ jobs:
           DRY_RUN_INPUT: ${{ inputs.dry_run }}
         with:
           script: |
+            const inactive = process.env.INACTIVE_DAYS?.trim();
+            const stale = process.env.STALE_DAYS?.trim();
+            const thresholds = [['CLOSE_INACTIVE_DAYS', inactive], ['CLOSE_STALE_DAYS', stale]];
+            const missing = thresholds.filter(([, raw]) => !raw).map(([name]) => name);
+            if (missing.length) {
+              core.notice(`Skipping inactivity sweep: set repository variables ${missing.join(', ')} to enable it.`);
+              return;
+            }
+            for (const [name, raw] of thresholds) {
+              const value = Number(raw);
+              if (!Number.isFinite(value) || value <= 0) {
+                core.setFailed(`${name} must be a positive number, got "${raw}"`);
+                return;
+              }
+            }
+            const days = Number(inactive);
+            const staleDays = Number(stale);
             // every call takes the current REST API version: the 2022-11-28 default marks issues.update deprecated
             github.hook.before('request', (options) => { options.headers['x-github-api-version'] = '2026-03-10'; });
             const MAINTAINERS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
             const SKIP_LABEL = 'keep-open';
             const MESSAGE = "This issue was closed because of inactivity. If it's still happening, reply here with the details and we'll reopen it.";
-            const days = Number(process.env.INACTIVE_DAYS);
-            const staleDays = Number(process.env.STALE_DAYS);
-            for (const [name, value] of [['INACTIVE_DAYS', days], ['STALE_DAYS', staleDays]]) {
-              if (!Number.isFinite(value) || value <= 0) {
-                core.setFailed(`${name} must be a positive number, got "${process.env[name]}"`);
-                return;
-              }
-            }
             const dryRun = context.eventName === 'workflow_dispatch'
               ? process.env.DRY_RUN_INPUT === 'true'
               : process.env.SCHEDULED_DRY_RUN !== 'false';
