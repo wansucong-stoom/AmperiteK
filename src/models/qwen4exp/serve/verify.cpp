@@ -253,8 +253,11 @@ int Engine::capture_windows() {
 
     ver.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
     ver_b.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
-    // every solo window width's graph is captured before READY, not by the first request that needs it
-    if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
+    // A lone slot runs on its view. warm_solo_graphs captures that view before READY;
+    // the home session is only bound between requests and needs no second set.
+    const bool view_only = o.batch == 1 && !solo() && !turns && !solo_off_ &&
+                           !o.diag_batch_check && !peer.valid() && xpeers.empty() && g.n_embd == 2048 && mtp_on && !dm_on;
+    if (o.serve && stages.empty() && !view_only && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;
     }

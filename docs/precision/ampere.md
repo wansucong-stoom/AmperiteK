@@ -11,7 +11,7 @@ else is a configure error. `gpu "auto"` selects every visible sm_86 card; an exp
 card of another capability stops the start. No kernel uses FP8 or FP4 tensor instructions (NVFP4 runs as integer MMQ),
 so no weight pack or KV format is excluded on 8.6 by design.
 
-Hy4-flash runs on an RTX 3090 (the README's measurements). Still open on Ampere:
+Hy4-flash runs on an RTX 3090 ([upstream measurements](https://github.com/Artiik373/amperite#benchmarks)). Still open on Ampere:
 
 - Kernel parity tests of the ported cluster kernels (GDN window, `gdn_gating_proj`) against the CPU references.
 - Decode-path PPL/KLD against the BF16 reference (`basalt-bench --kld`) for Hy4-flash and Qwen3.8-Flash-Next.
@@ -242,6 +242,13 @@ Amperite's own model on the `qwen4exp` path ([precision](qwen4-35b-a3b.md)). All
 query heads per KV head, including `--batch` segments) kernels support this shape. Flash-Next's token ids are unchanged. Development
 check, one RTX 3090 at 350 W: PPL 7.368, KLD 0.02204 (same top-1 93.96%) against llama.cpp on the same GGUF (20 chunks); there is no
 BF16 base yet.
+
+### AmperiteK decode checks
+
+Expert ranking compares a sortable key for finite usage, profile rank and flat expert ID;
+promotion thresholds and gains still use the original floats.
+See [the Qwen4 decode checks](amperitek-decode.md) for the fixed expert tiers, HC
+normalization rounding regression, NVFP4 CPU and GPU dots, output IDs and FP32 logits.
 
 ## Overlay optimizations (`amperite/sm86/`)
 

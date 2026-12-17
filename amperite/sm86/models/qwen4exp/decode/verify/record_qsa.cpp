@@ -48,11 +48,11 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the window's rows each
     // - row-wise identical arithmetic
     const bool qb = n > 1 && !st.kv_q4;
-    // the K norm + RoPE, the INT8 (or a resident FP16 batch window's) appends, the tail snapshot and the
-    // indexer appends of the group's rows in one launch, the same bits
-    const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && !st.kv_k8v5 && st.kv_mode == 0;
+    // Resident FP16 windows use the same per-head append as the segmented path.
+    const bool fp16 = (v_.batch_rec_ || (N == 2048 && ID == 128 && st.k_pool && st.v_pool)) &&
+                      !st.kv_int8 && !st.kv_k8v5 && st.kv_mode == 0;
     const bool k8v5_batch = v_.batch_rec_ && st.kv_k8v5;
-    const bool fused_pre = (((st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
+    const bool fused_pre = (((st.kv_int8 || fp16) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
                            qsa_dec_fused_supported(s);
     // --kv q4_0 in the same prelude: the rotation and the Q4_0 pack live in that launch, so the layer stops paying
     // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. The prelude's append writes the

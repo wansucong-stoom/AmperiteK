@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/q80_screen.hpp"
+#include "basalt/kernels/greedy_rows.hpp"
 
 namespace basalt::core {
 
@@ -69,7 +70,14 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
     const bool hcf = dec_draft_hcf() && basalt::kernels::hc_fused_shape_ok(N, g.hc_lr, g.n_expert, K);
     const int32_t* step = step_ + row0 * 4;
     const int32_t* pos = pos_ + row0 * NH;
-    const bool kv_fused = st_.kv_int8 && !st_.kv_q4 && !st_.kv_rot &&
+    // The catch-up's K/V branch reads xq_ while the draft row replaces mixed_.
+    // Only quantized K/V are independent of that write. The streamed Q reads xqr_.
+    const bool fp16 = par_ && N == 2048 && g.hc_lr == 256 && st_.k_pool && st_.v_pool &&
+                      !st_.kv_int8 && !st_.kv_hybrid && !st_.kv_k8v5 && st_.kv_mode != 1 &&
+                      wtype("self_attn.q_proj.weight") == GGML_Q8_0 &&
+                      wtype("self_attn.k_proj.weight") == GGML_Q8_0 &&
+                      wtype("self_attn.v_proj.weight") == GGML_Q8_0;
+    const bool kv_fused = (st_.kv_int8 || fp16) && !st_.kv_q4 && !st_.kv_rot &&
                           qsa_dec_fused_supported(s);
     const bool kv_par = par_ && full && !reuse_row && kv_fused;
     // chain-step kernels that start while the one before them still runs (the paths below all use the fused kernels)
@@ -163,6 +171,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 kp.kcur = kcur_; kp.vcur = vcur_; kp.pos_k = pos; kp.pos_stride = (int) NH;
                 kp.k_norm = f32("self_attn.k_norm.weight"); kp.steps = step;
                 kp.k_q = st_.k_q; kp.v_q = st_.v_q; kp.k_scale = st_.k_scale; kp.v_scale = st_.v_scale;
+                if (fp16) { kp.k_pool = st_.k_pool; kp.v_pool = st_.v_pool; }
                 kp.page_table = st_.page_table; kp.host = st_.host; kp.eps = EPS;
                 qsa_dec_kv_post(kp, T, s, rope_scaling(), ckv);
             } else
@@ -402,10 +411,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                             cudaMemcpyDeviceToHost, cs);
         if (sample_greedy_top_prob(head_logits_, T, (int) nv, sub ? dvocab_ : nullptr, out_ids_, probs_, cs))
             return true;
-        SamplerParams sp;
-        sp.greedy = true;
-        sp.temperature = 0.0f;
-        sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);
+        // Reuse the completed router's storage. Compute confidence before remapping the winning row.
+        sample_greedy_rows(head_logits_, T, (int) nv, out_ids_, logits_, (int) g.n_expert, cs);
         row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
         if (sub) map_ids(out_ids_, dvocab_, T, cs);
     } catch (const std::exception& e) {
