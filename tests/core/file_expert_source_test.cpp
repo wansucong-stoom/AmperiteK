@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cstring>
 #include <chrono>
 #include <cstddef>
@@ -27,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -139,6 +141,24 @@ void test_native_variable_layout() {
                 source.blob(layers, 0) == nullptr && source.blob(0, experts) == nullptr,
             "native bounds check accepted an invalid layer or expert");
     require(source.reads() == 4, "invalid native lookups changed the read count");
+    const int32_t ids[] = {0, -1, 1, (int32_t) experts};
+    for (int i = 0; i < 64; ++i) source.advise_cpu(i % layers, ids, 4);
+    require(source.reads() == 4, "read-ahead counted as a lookup");
+
+    // CPU decode and an upload may look up different blobs in the same stable mapping.
+    constexpr int lookups = 16384;
+    const auto bytes = source.file_read_bytes();
+    std::barrier start(2);
+    const auto lookup = [&](int layer) {
+        start.arrive_and_wait();
+        for (int i = 0; i < lookups; ++i) source.blob(layer, i % experts);
+    };
+    std::thread upload(lookup, 1);
+    lookup(0);
+    upload.join();
+    require(source.reads() == 4 + 2 * lookups &&
+                source.file_read_bytes() == bytes + lookups * (first_fmt.bytes + second_fmt.bytes),
+            "concurrent lookups lost counts");
 
     check_file_size_rejection(source, dir.path, layers, experts, total);
     create_experts(dir.path, total, {{layer0_bytes, 'c'}});
@@ -147,6 +167,7 @@ void test_native_variable_layout() {
     require(opened, "source failed to reopen after size errors: " + err);
     const uint8_t* reopened = source.blob(1, 0);
     require(reopened && source.reads() == 1 && reopened[0] == 'c', "reopened native source kept stale state");
+    source.advise_cpu(1, ids, 4);
     source.close();
 }
 
@@ -828,6 +849,10 @@ void test_v8_spare_best_fit() {
             "pin_cache_complement failed: " + err);
     require(!src.has_resident(0, 0) && src.has_resident(0, 1) && src.has_resident(0, 2),
             "unexpected initial v8 complement residency");
+    const int32_t in_ram[] = {1, 2}, mixed[] = {2, 0, 1};
+    src.advise_cpu(0, in_ram, 2);
+    src.advise_cpu(0, mixed, 3);
+    require(src.file_reads() == 0 && src.ram_reads() == 0, "hint changed tier counters");
     const int64_t init_spares = src.spares_free();
     require(init_spares >= 1, "expected at least 1 initial spare place");
 

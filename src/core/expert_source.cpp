@@ -194,6 +194,48 @@ bool available_memory_bytes(uint64_t& bytes, bool pinned) {
 
 // ================================ THE FILE-BACKED SOURCE ================================
 
+// A helper thread issues the read-ahead so the caller never waits on the kernel.  The queue is bounded; a request
+// that does not fit is dropped (the pages are then read on first touch, as without the advice).
+struct FileExpertSource::AdviseWorker {
+    explicit AdviseWorker(const FileExpertSource* s) : src(s), th([this] { run(); }) {}
+    ~AdviseWorker() {
+        { std::lock_guard<std::mutex> g(mu); stop = true; }
+        cv.notify_one();
+        th.join();
+    }
+    void drain() {
+        std::unique_lock<std::mutex> g(mu);
+        q.clear();
+        cv.wait(g, [this] { return !busy; });
+    }
+    void run() {
+        std::vector<std::pair<int32_t, int32_t>> batch;
+        std::unique_lock<std::mutex> g(mu);
+        for (;;) {
+            cv.wait(g, [this] { return stop || !q.empty(); });
+            if (stop) return;
+            batch.swap(q);
+            busy = true;
+            g.unlock();
+            // Residency can change between windows. Only the fixed file layout is safe here.
+            for (const auto& [l, e] : batch)
+                if (const uint8_t* p = src->mapped_blob(l, e))
+                    basalt::platform::advise_willneed(p, src->blob_bytes_at(l, e));
+            batch.clear();
+            g.lock();
+            busy = false;
+            cv.notify_all();
+        }
+    }
+    static constexpr size_t kMaxQueued = 512;
+    const FileExpertSource* src;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::pair<int32_t, int32_t>> q;
+    bool stop = false, busy = false;
+    std::thread th;
+};
+
 FileExpertSource::FileExpertSource() = default;
 FileExpertSource::~FileExpertSource() { advise_worker_.reset(); close(); }
 
@@ -333,6 +375,7 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
 }
 
 void FileExpertSource::close() {
+    if (advise_worker_) advise_worker_->drain();
     repin_join();
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
@@ -418,7 +461,7 @@ void FileExpertSource::close() {
     layer_blob_bytes_.clear();
     expert_bytes_.clear();
     expert_off_.clear();
-    reads_ = 0;
+    reads_.store(0, std::memory_order_relaxed);
 }
 
 
@@ -1618,7 +1661,8 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
             file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
         if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (result != nullptr) ++reads_;
+    // A deferred upload can look up a blob alongside the CPU pool.
+    if (result != nullptr) reads_.fetch_add(1, std::memory_order_relaxed);
     return result;
 }
 
@@ -1630,45 +1674,21 @@ const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) co
     return !override_.empty() ? override_[index] : nullptr;
 }
 
-// A helper thread issues the read-ahead so the caller never waits on the kernel.  The queue is bounded; a request
-// that does not fit is dropped (the pages are then read on first touch, as without the advice).
-struct FileExpertSource::AdviseWorker {
-    explicit AdviseWorker(const FileExpertSource* s) : src(s), th([this] { run(); }) {}
-    ~AdviseWorker() {
-        { std::lock_guard<std::mutex> g(mu); stop = true; }
-        cv.notify_one();
-        th.join();
-    }
-    void run() {
-        std::vector<std::pair<int32_t, int32_t>> batch;
-        for (;;) {
-            {
-                std::unique_lock<std::mutex> g(mu);
-                cv.wait(g, [this] { return stop || !q.empty(); });
-                if (q.empty()) return;
-                batch.swap(q);
-            }
-            (void) src->advise_pairs(batch.data(), (int64_t) batch.size());
-            batch.clear();
-        }
-    }
-    static constexpr size_t kMaxQueued = 512;
-    const FileExpertSource* src;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::vector<std::pair<int32_t, int32_t>> q;
-    bool stop = false;
-    std::thread th;
-};
-
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
-    if (base_ == nullptr || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
+    if (!base_ || !ids || layer < 0 || layer >= n_layers_ || n <= 0 || (uint64_t) n > AdviseWorker::kMaxQueued ||
+        !basalt::platform::read_ahead_enabled()) return;
+    // Snapshot just the file misses while the caller still owns the residency table.
+    const auto needed = [&](int32_t e) { return e >= 0 && e < n_expert_ && !resident_blob(layer, e); };
+    while (n && !needed(*ids)) { ++ids; --n; }
+    if (!n) return;
     std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker(this)); });
     AdviseWorker& w = *advise_worker_;
     {
         std::lock_guard<std::mutex> g(w.mu);
         if (w.q.size() + (size_t) n > AdviseWorker::kMaxQueued) return;
-        for (int64_t i = 0; i < n; ++i) w.q.emplace_back((int32_t) layer, ids[i]);
+        w.q.emplace_back((int32_t) layer, *ids);
+        for (int64_t i = 1; i < n; ++i)
+            if (needed(ids[i])) w.q.emplace_back((int32_t) layer, ids[i]);
     }
     w.cv.notify_one();
 }

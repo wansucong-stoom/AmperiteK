@@ -410,7 +410,7 @@ public:
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     /// Blobs touched, for the driver to report.  With `h = 0` this is `48 * k` per token and the number is only
     /// interesting once Phase 3 makes it not so.
-    int64_t reads() const override { return reads_; }
+    int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
 
 private:
     struct AdviseWorker;
@@ -521,7 +521,7 @@ private:
     uint64_t ram_piece_bytes_ = 0;
     std::unordered_map<uint64_t, uint64_t> spare_cap_;        // offset -> true slot capacity while taken or landed
     std::atomic<int64_t> file_reads_{0};
-    int64_t reads_ = 0;
+    std::atomic<int64_t> reads_{0};
     int fd_ = -1;
     std::string path_;   ///< the mapped file, which the bulk reads open unbuffered
 };
