@@ -1294,7 +1294,12 @@ uint64_t FileExpertSource::ram_give_back(uint64_t want) {
         for (size_t i = 0; i < complement_offsets_.size(); ++i) {
             const uint64_t off = complement_offsets_[i];
             if (off >= complement_bytes_) continue;   // the top-up and homes regions are separate allocations
-            if (off < hi && off + layer_blob_bytes_[i / (size_t) n_expert_] > lo) {
+            // A small expert can occupy a larger swap place. Retire the whole place
+            // if its unused tail overlaps the piece, too.
+            const auto place = spare_cap_.find(off);
+            const uint64_t cap = place != spare_cap_.end() ? place->second :
+                blob_bytes_at((int64_t) i / n_expert_, (int64_t) i % n_expert_);
+            if (off < hi && off + cap > lo) {
                 piece.experts.emplace_back(i, off);
                 complement_offsets_[i] = kNoComplement;
             }
@@ -1342,8 +1347,12 @@ uint64_t FileExpertSource::ram_take_back(uint64_t budget) {
         // shortcut: an expert the cache moved into a slot meanwhile keeps that slot and gets its RAM copy back too
         if (complement_offsets_[i] == kNoComplement && copy_from_files(layer, expert, base + off))
             complement_offsets_[i] = off;
-        else
-            spare_free_.emplace_back(off, layer_blob_bytes_[(size_t) layer]);   // the place stays usable for swaps
+        else {
+            // The expert has another home. Its old place was sized for this expert
+            // or inherited from a swap, not necessarily the largest blob in the layer.
+            auto place = spare_cap_.extract(off);
+            spare_free_.emplace_back(off, place ? place.mapped() : blob_bytes_at(layer, expert));
+        }
     }
     spare_free_.insert(spare_free_.end(), piece.spares.begin(), piece.spares.end());
     piece.experts.clear();

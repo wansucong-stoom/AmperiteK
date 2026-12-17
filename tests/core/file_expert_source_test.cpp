@@ -892,6 +892,39 @@ void test_v8_spare_best_fit() {
     src.spare_return(0, off_large2);
     for (uint64_t off_d : drained) src.spare_return(0, off_d);
     src.close();
+
+    // While its piece is out, the medium expert gets a new home. Its old place is
+    // followed by the small expert, so using the layer maximum would overlap it.
+    if constexpr (basalt::platform::kPreferHostVmm) {
+        require(src.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err), err);
+        src.set_spares(0);
+        require(src.pin_cache_complement(cache, err, true, {}, -1, 0), err);
+        if (src.complement_allocation_pinned()) {
+            const uint64_t released = src.ram_give_back(1);
+            require(released && !src.has_resident(0, 1) && !src.has_resident(0, 2), "v8 piece was not released");
+            std::vector<uint8_t*> dst;
+            require(src.homes_take({{0, 1}}, err, dst), err);
+            require(src.copy_blob(0, 1, dst.at(0)), "failed to move the medium expert");
+            src.homes_commit();
+            require(src.ram_take_back(released) == released && src.spares_free() == 1, "v8 piece not restored");
+            uint64_t off = 0;
+            require(!src.spare_take(0, off, 0), "restored v8 spare accepted an oversized expert");
+            require(src.resident_blob(0, 1) == dst[0] && src.equals_file(0, 1, dst[0]) &&
+                    src.equals_file(0, 2, src.resident_blob(0, 2)), "v8 expert changed during a RAM round trip");
+
+            // Repeat with a small expert in the medium place. The place must not shrink.
+            uint8_t* place = src.spare_take(0, off, 2);
+            require(place && off == 0 && src.copy_blob(0, 2, place), "could not reuse the medium place");
+            require(src.spare_release(0, 2) && src.spare_land(0, 2, off), "small expert did not move");
+            require(src.ram_give_back(1) == released && src.homes_take({{0, 2}}, err, dst), "second v8 move failed");
+            require(src.copy_blob(0, 2, dst.at(0)), "failed to move the small expert");
+            src.homes_commit();
+            require(src.ram_take_back(released) == released && src.spares_free() == 2, "lost a v8 spare");
+            require(src.spare_take(0, off, 1) == place && off == 0, "restored v8 spare lost its capacity");
+            src.spare_return(0, off);
+        }
+        src.close();
+    }
     cache.close();
 }
 
