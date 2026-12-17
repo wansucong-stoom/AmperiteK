@@ -93,6 +93,8 @@ const Case CASES[] = {
     {"out I8ROW", 1001, 4096, 2048, 32, {-1, -1}},
     {"qkv I8ROW", 1001, 2048, 8192, 32, {-1, -1}},
     {"z I8ROW", 1001, 2048, 4096, 32, {-1, -1}},
+    {"z Q8_0 a3b", 8, 2048, 4096, 34, {0, -1}},
+    {"kv Q8_0 a3b", 8, 2048, 512, 34, {0, -1}},
 };
 
 uint16_t sane_half(std::mt19937& rng) {
@@ -354,10 +356,13 @@ bool parity(const Case& c, cudaStream_t s) {
     if (!wrote)
         std::printf("   %s wrote no output: %lld of %d values are not finite, %lld are zero\n", c.name, unwritten,
                     TM * c.n_out, zeros);
+    uint64_t hash = 1469598103934665603ull;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(g8);
+    for (std::size_t i = 0; i < ybytes; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
     std::printf("%-12s %5d x %5d  T-columns bitwise: %s (%lld diff, %lld nonfinite)  vs native_mmvq: max|d| %.3e  "
-                "max|d|/max|ref| %.3e  rms %.3e  nonfinite %lld  %s\n",
+                "max|d|/max|ref| %.3e  rms %.3e  nonfinite %lld  hash %016llx  %s\n",
                 c.name, c.n_in, c.n_out, bits == 0 ? "yes" : "NO", bits, nonfinite_t, e_nat.maxabs, e_nat.relative(),
-                e_nat.rms(), e_nat.nonfinite, ok ? "PASS" : "FAIL");
+                e_nat.rms(), e_nat.nonfinite, (unsigned long long) hash, ok ? "PASS" : "FAIL");
     cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(yref); cudaFree(yt);
     return ok;
 }
@@ -391,7 +396,12 @@ bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
     }
     for (int T = 1; T <= TM; ++T)
         basalt::kernels::dense_tc_pair(a.type, dwa, ya + (std::size_t) T * TM * a.n_out, a.n_out, b.type, dwb,
-                                       yb + (std::size_t) T * TM * b.n_out, b.n_out, xq, a.n_in, T, s);
+                                        yb + (std::size_t) T * TM * b.n_out, b.n_out, xq, a.n_in, T, s);
+    const bool small_q8 = a.type == 8 && b.type == 8 && a.n_in == 2048;
+    if (small_q8)
+        for (int j = 0; j < 8; ++j)
+            basalt::kernels::dense_tc_pair(a.type, dwa, ya + j * a.n_out, a.n_out, b.type, dwb, yb + j * b.n_out,
+                                           b.n_out, (const uint8_t*) xq + j * qcol, a.n_in, 1, s);
     if (!ck(cudaStreamSynchronize(s), "pair run")) return false;
     bool ok = true;
     for (int m = 0; m < 2; ++m) {
@@ -403,6 +413,18 @@ bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
         cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost);
         long long bits = 0;
         const float* g8 = got.data() + (std::size_t) TM * TM * c.n_out;
+        if (small_q8) {
+            std::vector<uint8_t> q(8 * qcol);
+            if (!ck(cudaMemcpy(q.data(), xq, q.size(), cudaMemcpyDeviceToHost), "pair q8")) return false;
+            const auto cpu = cpu_ref(c, m == 0 ? wa : wb, q, 8);
+            Err e;
+            for (size_t i = 0; i < cpu.size(); ++i) {
+                e.add(g8[i], cpu[i]);
+                bits += std::memcmp(&got[i], &g8[i], 4) != 0;
+            }
+            std::printf("pair %s vs double: max abs %.3e relative to max %.3e\n", c.name, e.maxabs, e.relative());
+            ok = ok && !e.nonfinite && e.relative() < 1.e-5;
+        }
         for (int T = 1; T <= TM; ++T)
             for (int j = 0; j < T; ++j)
                 for (int r = 0; r < c.n_out; ++r)
@@ -505,8 +527,7 @@ void bench(cudaStream_t s, const char* pick, bool warm) {
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
         cudaDeviceSynchronize();
         basalt::kernels::native_quantize_q8_1(dx, xq, c->n_in, TB, s);
-        std::printf("%-12s %5d x %5d  %.1f MB  floor %.2f us at 1.79 TB/s\n", c->name, c->n_in, c->n_out, wb / 1e6,
-                    wb / 1.79e6);
+        std::printf("%-12s %5d x %5d  %.1f MB\n", c->name, c->n_in, c->n_out, wb / 1e6);
         std::printf("   T   native us   GB/s   dtc us   GB/s   speedup   dtc as 8-column launches us\n");
         const std::size_t qcol = basalt::kernels::native_q8_1_bytes(c->n_in, 1);
         for (const int T : {1, 2, 4, 8, 16, 32, 64, 128, TB}) {
@@ -528,11 +549,12 @@ void bench(cudaStream_t s, const char* pick, bool warm) {
 }
 
 // --bench-pair: dense_tc_pair of qkv + z against dense_tc qkv then native z, L2-cold (--bench-warm: L2-warm)
-void bench_pair(cudaStream_t s, bool warm) {
-    const int pairs[][2] = {{0, 6}, {1, 5}, {3, 5}, {0, 4}, {1, 6}, {3, 6}, {25, 26}};
+void bench_pair(cudaStream_t s, bool warm, const char* pick) {
+    const int pairs[][2] = {{0, 6}, {1, 5}, {3, 5}, {0, 4}, {1, 6}, {3, 6}, {25, 26}, {33, 41}, {42, 42}};
     std::printf("\npair bench: us per call (median of 7 graph replays)\n");
     for (const auto& pr : pairs) {
         const Case &a = CASES[pr[0]], &b = CASES[pr[1]];
+        if (pick && !std::strstr(a.name, pick)) continue;
         const std::size_t wba = basalt::kernels::native_mmvq_weight_bytes(a.type, a.n_in, a.n_out);
         const std::size_t wbb = basalt::kernels::native_mmvq_weight_bytes(b.type, b.n_in, b.n_out);
         const std::size_t wb = ((wba + 255) & ~(std::size_t) 255) + ((wbb + 255) & ~(std::size_t) 255);
@@ -558,9 +580,8 @@ void bench_pair(cudaStream_t s, bool warm) {
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
         cudaDeviceSynchronize();
         basalt::kernels::native_quantize_q8_1(dx, xq, a.n_in, 8, s);
-        std::printf("%-10s + %-10s %.1f MB  floor %.2f us at 1.79 TB/s\n   T   serial us   pair us   GB/s\n", a.name,
-                    b.name, (wba + wbb) / 1e6, (wba + wbb) / 1.79e6);
-        for (int T = 1; T <= 4; ++T) {
+        std::printf("%-10s + %-10s %.1f MB\n   T   serial us   pair us   GB/s\n", a.name, b.name, (wba + wbb) / 1e6);
+        for (int T : {1, 2, 3, 4, 6, 8}) {
             const double ts = time_graph([&](int l0) {
                 const int l = warm ? 0 : l0;
                 basalt::kernels::dense_tc(a.type, dw + wb * l, xq, y0, a.n_in, a.n_out, T, s);
@@ -695,23 +716,36 @@ int main(int argc, char** argv) {
     }
     cudaStream_t s;
     cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
-    bool only_bench = false, run_bench = false, pair_only = false, bench_pair_on = false, warm = false;
+    bool only_bench = false, run_bench = false, pair_only = false, bench_pair_on = false, warm = false, single_only = false;
     const char* pick = nullptr;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--bench-only") only_bench = run_bench = true;
         else if (a == "--bench") run_bench = true;
         else if (a == "--pair-only") pair_only = true;          // only the dense_tc_pair checks
+        else if (a == "--single-only") single_only = true;
         else if (a == "--bench-pair") bench_pair_on = true;
         else if (a == "--bench-warm") warm = true;
         else if (a == "--bench-cases" && i + 1 < argc) pick = argv[++i];
         else {
             std::printf("usage: dense_tc_parity [--bench | --bench-only] [--bench-cases NAMES] [--bench-warm] "
-                        "[--bench-pair] [--pair-only]\n");
+                        "[--bench-pair] [--pair-only | --single-only]\n");
             return 2;
         }
     }
+    if (single_only && (pair_only || bench_pair_on)) return 2;
     bool ok = true;
+    if (single_only && !only_bench) {
+        int count = 0;
+        for (const Case& c : CASES) {
+            if (pick && !std::strstr(c.name, pick)) continue;
+            ok = parity(c, s) && ok;
+            ++count;
+        }
+        if (!count) return 2;
+        if (run_bench) bench(s, pick, warm);
+        return ok ? 0 : 1;
+    }
     if (!only_bench) {
         {   // the reference itself: the project's scalar dequantizers against ggml's, once per format
             std::mt19937 rng(20260101u);
@@ -725,8 +759,14 @@ int main(int argc, char** argv) {
         if (!pair_only)
             for (const Case& c : CASES) ok = parity(c, s) && ok;   // parity() skips a shape the path rejects
         const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
-                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {36, 37}};
-        for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
+                                 {20, 17}, {25, 26}, {25, 4}, {0, 26}, {36, 37}, {33, 41}, {42, 42}};
+        for (const auto& pr : pairs)
+            if (!pair_only || !pick || std::strstr(CASES[pr[0]].name, pick))
+                ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
+        if (pair_only && pick) {
+            if (run_bench && bench_pair_on) bench_pair(s, warm, pick);
+            return ok ? 0 : 1;
+        }
         ok = swiglu_down_identity(512, 2048, s) && ok;
         ok = swiglu_down_identity(1024, 4096, s) && ok;
         for (const Case& c : CASES)
@@ -745,7 +785,7 @@ int main(int argc, char** argv) {
         ok = i8_wide_identity(*q8, z8, s) && ok;   // the Q8_0 GDN qkv and z pair
     }
     if (run_bench) {
-        if (bench_pair_on) bench_pair(s, warm);
+        if (bench_pair_on) bench_pair(s, warm, pick);
         else bench(s, pick, warm);
     }
     std::printf("%s\n", ok ? "PASS" : "FAIL");

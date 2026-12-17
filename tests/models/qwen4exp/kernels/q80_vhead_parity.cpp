@@ -14,7 +14,7 @@
 //   5. A cold microbench at the head's shape (L2 flushed before each launch), with the split's two sides timed alone.
 // Random Q8_0 rows (ggml's rounding of Gaussian weights) with 64 rows per column leaned towards it, so each column has
 // a head's spread of near-top logits, and random columns quantized by native_quantize_q8_1.
-//   q80_vhead_parity [rows] [iters]
+//   q80_vhead_parity [rows] [iters] [width: 2048 or 2560]
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
@@ -40,8 +40,9 @@ namespace {
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
-constexpr int kNin = 2560, kBpr = 80, kBlk = 34, kMaxT = 8;
-constexpr size_t kRb = (size_t) kBpr * kBlk;
+constexpr int kBlk = 34, kMaxT = 8;
+int kNin, kBpr;
+size_t kRb;
 
 // ggml's Q8_0 rounding of one row
 void quantize_row(const float* w, uint8_t* out) {
@@ -242,6 +243,10 @@ int wide_check(int n_in, int rows, cudaStream_t s) {
 int main(int argc, char** argv) {
     const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
     const int iters = argc > 2 ? std::atoi(argv[2]) : 5;
+    kNin = argc > 3 ? std::atoi(argv[3]) : 2560;
+    if (kNin != 2048 && kNin != 2560) return 2;
+    kBpr = kNin / 32;
+    kRb = (size_t) kBpr * kBlk;
     int fail = 0;
     // ---- the head and the columns
     std::mt19937_64 rng(35);
@@ -277,6 +282,11 @@ int main(int argc, char** argv) {
             quantize_row(wr.data(), &hw[(size_t) r * kRb]);
         }
     }
+    // Include ties in the planted top rows, including across the cutoff.
+    if (kNin == 2048 && planted.size() == kMaxT * 64)
+        for (int c = 0; c < kMaxT; ++c)
+            for (int i : {0, 18, 62})
+                std::memcpy(hw.data() + planted[c * 64 + i + 1] * kRb, hw.data() + planted[c * 64 + i] * kRb, kRb);
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     if (std::getenv("WIDE_ONLY")) return wide_check(2048, rows, s);
@@ -326,7 +336,7 @@ int main(int argc, char** argv) {
         for (int r = 0; r < rows; r += 97) sample.push_back(r);
         for (int c = 0; c < kMaxT; ++c)
             for (int r : sample) {
-                const double ref = dot_ref(&hw[(size_t) r * kRb], &hxq[(size_t) c * 80 * 36]);
+                const double ref = dot_ref(&hw[(size_t) r * kRb], &hxq[(size_t) c * kBpr * 36]);
                 const double e = std::fabs((double) one[(size_t) c * rows + r] - ref);
                 max_abs = std::max(max_abs, e);
                 max_rel = std::max(max_rel, e / std::max(1e-6, std::fabs(ref)));
@@ -342,7 +352,7 @@ int main(int argc, char** argv) {
         const bool vs_ref = std::memcmp(b.data(), one.data(), b.size() * 4) == 0;
         bool vs_solo = true;   // each column alone (T = 1) is its bits in the window
         for (int c = 0; c < nc; ++c) {
-            k::q80p_mmvq(wp, (const uint8_t*) xq + (size_t) c * 80 * 36, y0, kNin, rows, 1, s);
+            k::q80p_mmvq(wp, (const uint8_t*) xq + (size_t) c * kBpr * 36, y0, kNin, rows, 1, s);
             std::vector<float> a((size_t) rows);
             ck(cudaMemcpyAsync(a.data(), y0, (size_t) rows * 4, cudaMemcpyDeviceToHost, s), "a");
             ck(cudaStreamSynchronize(s), "solo sync");
@@ -388,7 +398,7 @@ int main(int argc, char** argv) {
         ck(cudaMemcpyAsync(kd, &K, sizeof(int), cudaMemcpyHostToDevice, s), "k up");
         std::vector<float> first((size_t) kMaxT * rows);   // each column at one column
         for (int c = 0; c < kMaxT; ++c) {
-            k::q80p_vhead(wp, (const uint8_t*) xq + (size_t) c * 80 * 36, y1, kNin, rows, 1, kd, scratch, s);
+            k::q80p_vhead(wp, (const uint8_t*) xq + (size_t) c * kBpr * 36, y1, kNin, rows, 1, kd, scratch, s);
             ck(cudaMemcpyAsync(&first[(size_t) c * rows], y1, (size_t) rows * 4, cudaMemcpyDeviceToHost, s), "first");
         }
         ck(cudaStreamSynchronize(s), "first sync");

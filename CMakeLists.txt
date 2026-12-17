@@ -1994,6 +1994,7 @@ add_executable(q80_vhead_parity tests/models/qwen4exp/kernels/q80_vhead_parity.c
 target_include_directories(q80_vhead_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q80_vhead_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q80_vhead_parity COMMAND q80_vhead_parity 20000 3)
+basalt_gpu_test(NAME q80_vhead_parity_a3b COMMAND q80_vhead_parity 20000 3 2048)
 add_executable(q6k_head_parity tests/models/qwen4exp/kernels/q6k_head_parity.cpp)
 target_include_directories(q6k_head_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q6k_head_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

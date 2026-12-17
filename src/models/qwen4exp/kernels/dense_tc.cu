@@ -378,7 +378,7 @@ __device__ __forceinline__ float dtc_out(float v, const uint8_t* w, int n_out, s
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 // block blk of nblk; smem: smem_bytes<TYPE, S, MT, KS>() bytes, 128-byte aligned: the ring, the warp sums and, for
 // IQ3_S, the codebook
-template<int TYPE, int S, int MT, int KS>
+template<int TYPE, int S, int MT, int KS, bool Out = false>
 __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem, const uint8_t* __restrict__ w,
                                                const uint8_t* __restrict__ x, float* __restrict__ y, int n_in,
                                                int n_out, int ncols) {
@@ -391,11 +391,25 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
     const int nchunk = n_in / (512 * KS), nb32 = n_in / 32;
     const size_t row_bytes = (size_t) (n_in / 256) * SB;
     const int ntiles = (n_out + R - 1) / R;
-    const int mine = blk < ntiles ? (ntiles - 1 - blk) / nblk + 1 : 0;
+    const int mine = Out ? 1 : (blk < ntiles ? (ntiles - 1 - blk) / nblk + 1 : 0);
     const int nunits = mine * nchunk;
     auto issue = [&](int u) {   // unit u = (tile, chunk) into slot u % S
         const int tile = blk + (u / nchunk) * nblk, c = u % nchunk;
         uint8_t* dst = ring + (u % S) * SLOT;
+        if constexpr (Out) {
+            // One warp takes the first 32 vectors of a row; the first warp takes all row tails.
+            static_assert(TYPE == 8 && MT == 1 && KS == 1 && CB == 34 * 16);
+            const uint8_t* src = w + tile * R * row_bytes + c * CB;
+            auto copy = [&](int r, int k) {
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
+                             "r"((unsigned) __cvta_generic_to_shared(dst + r * RS + k * 16)),
+                             "l"(src + r * row_bytes + k * 16) : "memory");
+            };
+#pragma unroll
+            for (int r = wp; r < R; r += 4) copy(r, lane);
+            if (wp == 0) copy(lane / 2, 32 + (lane & 1));
+            return;
+        }
         for (int q = tid; q < R * NU; q += NT) {
             const int r = q / NU, k = q - r * NU;
             const int row = min(tile * R + r, n_out - 1);
@@ -452,10 +466,11 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
         const int row0 = tile * R;
         const int rA = min(row0 + 16 * mt + g, n_out - 1), rB = min(row0 + 16 * mt + g + 8, n_out - 1);
         const uint8_t* slot = ring + (u % S) * SLOT;
-        const uint8_t* const p[2] = {
-            slot + (16 * mt + g) * RS + ((uintptr_t) (w + (size_t) rA * row_bytes + (size_t) c * CB) & 15) + sbi * SB,
-            slot + (16 * mt + g + 8) * RS + ((uintptr_t) (w + (size_t) rB * row_bytes + (size_t) c * CB) & 15) +
-                sbi * SB};
+        const auto offset = [&](int row) {
+            return Out ? 0 : (uintptr_t) (w + (size_t) row * row_bytes + (size_t) c * CB) & 15;
+        };
+        const uint8_t* const p[2] = {slot + (16 * mt + g) * RS + offset(rA) + sbi * SB,
+                                      slot + (16 * mt + g + 8) * RS + offset(rB) + sbi * SB};
         half_sb_terms<TYPE>(acc, p, n, t, xf, t0, t1, t2, t3, grid);
         if (c == nchunk - 1) {   // the tile: each m-tile's warp sums, added in warp order (hb, then ks)
             float* rw = red + wp * 16 * kMaxCols;
@@ -492,6 +507,13 @@ __global__ void __launch_bounds__(MT * KS * 128) dense_tc_kernel(const uint8_t* 
     dense_tc_block<TYPE, S, MT, KS>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols);
 #elif defined(__CUDA_ARCH__)
     __trap();
+#endif
+}
+
+__global__ void __launch_bounds__(128) dense_out_q8_kernel(const uint8_t* w, const uint8_t* x, float* y, int cols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(128) uint8_t smem[];
+    dense_tc_block<8, 3, 1, 1, true>(blockIdx.x, gridDim.x, smem, w, x, y, 4096, 2048, cols);
 #endif
 }
 
@@ -1101,6 +1123,72 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
 }
 #endif
 
+// Keep the two halves of each row in separate slots. Each warp still accumulates its original chunks in order.
+constexpr int half_bytes = 4 * Fmt<8>::SB, half_pitch = one_row_stride(half_bytes);
+constexpr int half_smem = 32 * half_pitch + 8 * 16 * kMaxCols * 4;
+#if defined(__CUDA_ARCH__)
+__device__ __forceinline__ void pair_halves(uint8_t* slots, PairMat a, PairMat b, const uint8_t* x, int cols) {
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int hb = wp & 3, first = a.n_out / 16, nt = first + b.n_out / 16;
+    constexpr int ws = 16 * kMaxCols;
+    float* red = reinterpret_cast<float*>(slots + 32 * half_pitch);
+    auto issue = [&](int tile, int j) {
+        const uint8_t* ptr = (tile < first ? a.w : b.w) +
+            (size_t)(tile < first ? tile : tile - first) * 32 * half_bytes + j * half_bytes;
+        uint8_t* slot = slots + j * 16 * half_pitch;
+        auto copy = [&](int r, int c) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
+                         "r"((unsigned)__cvta_generic_to_shared(slot + r * half_pitch + c * 16)),
+                         "l"(ptr + r * 2 * half_bytes + c * 16) : "memory");
+        };
+#pragma unroll
+        for (int r = wp; r < 16; r += 8) {
+            copy(r, lane);
+            copy(r, lane + 32);
+        }
+        if (wp < 2) copy(tid / 4, 64 + t);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    issue(blockIdx.x, 0);
+    issue(blockIdx.x, 1);
+    XFrag xf[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) pair_xfrag(xf[j], (wp >> 2) + 2 * j, hb, g, t, x, 64, cols);
+    for (int tile = blockIdx.x; tile < nt; tile += gridDim.x) {
+        float acc[4] = {};
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            if (j == 0 || tile + gridDim.x < nt) asm volatile("cp.async.wait_group 1;" ::: "memory");
+            else asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+            const uint8_t* p0 = slots + (j * 16 + g) * half_pitch + (wp / 2) * Fmt<8>::SB;
+            const uint8_t* const p[2] = {p0, p0 + 8 * half_pitch};
+            half_sb_terms<8>(acc, p, hb & 1, t, xf[j], 0, 0, 0, 0);
+            __syncthreads();
+            if (tile + gridDim.x < nt) issue(tile + gridDim.x, j);
+        }
+        float* rw = red + wp * ws + g * kMaxCols + 2 * t;
+        rw[0] = acc[0]; rw[1] = acc[1];
+        rw[8 * kMaxCols] = acc[2]; rw[8 * kMaxCols + 1] = acc[3];
+        __syncthreads();
+        if (tid < ws && tid % kMaxCols < cols) {
+            const float* rr = red + tid;
+            const float v = ((rr[0] + rr[4 * ws]) + (rr[ws] + rr[5 * ws])) +
+                            ((rr[2 * ws] + rr[6 * ws]) + (rr[3 * ws] + rr[7 * ws]));
+            const PairMat& m = tile < first ? a : b;
+            m.y[(size_t)(tid % kMaxCols) * m.n_out + (tile < first ? tile : tile-first) * 16 + tid / kMaxCols] = v;
+        }
+    }
+}
+
+#endif
+__global__ void __launch_bounds__(256, 2) dense_pair_q8_kernel(PairMat a, PairMat b, const uint8_t* x, int cols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(128) uint8_t smem[];
+    pair_halves(smem, a, b, x, cols);
+#endif
+}
+
 template<bool XR, bool DB, bool LQ>
 __global__ void __launch_bounds__(256) dense_tc_pair_kernel(PairMat m0, PairMat m1, const uint8_t* __restrict__ x,
                                                             int n_in, int ncols) {
@@ -1462,6 +1550,18 @@ static void opt_in_check(cudaError_t e, const char* who) {
 // The live configuration: DEC_DTC2 2 | 4 | 8 | 16 and DEC_PAIR 2 | 4 | 16 (see src/core/verify/).
 constexpr int g_pair = 22;
 
+void launch_q8_tiles(PairMat m0, PairMat m1, const void* x, int ncols, cudaStream_t s) {
+    constexpr int bytes = half_smem;
+    static std::atomic<bool> set[64];
+    const int dev = opt_in_device("dense_tc_pair");
+    if (!set[dev].load(std::memory_order_acquire)) {
+        opt_in_check(cudaFuncSetAttribute(dense_pair_q8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes), "dense_tc_pair");
+        set[dev].store(true, std::memory_order_release);
+    }
+    dense_pair_q8_kernel<<<std::min(2 * sm_count(), (m0.n_out + m1.n_out) / 16), 256, bytes, s>>>(
+        m0, m1, (const uint8_t*) x, ncols);
+}
+
 template<int TYPE, int S, int MT, int KS>
 void launch_s(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     const size_t smem = smem_bytes<TYPE, S, MT, KS>();
@@ -1546,6 +1646,13 @@ template<int TYPE>
 void launch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     static_assert(tile_smem_bytes<TYPE>(90 * 1024 / 32) <= 99 * 1024, "two tiles (and the codebook) fit the opt-in");
     const DenseTcLayout l = layout_of<TYPE>(w, n_in, n_out);
+    if constexpr (TYPE == 8) {
+        if (l == DenseTcLayout::split1 && n_in == 4096 && n_out == 2048 && ((uintptr_t) w & 15) == 0) {
+            dense_out_q8_kernel<<<128, 128, smem_bytes<8, 3, 1, 1>(), s>>>(
+                (const uint8_t*) w, (const uint8_t*) x, y, ncols);
+            return;
+        }
+    }
     if (l == DenseTcLayout::one) launch_one<TYPE, 24>(w, x, y, n_in, n_out, ncols, s);
     else if (l == DenseTcLayout::tile) launch_tile<TYPE>(w, x, y, n_in, n_out, ncols, s);
     else if (l == DenseTcLayout::split2) launch_s<TYPE, 3, 1, 2>(w, x, y, n_in, n_out, ncols, s);
@@ -1722,6 +1829,12 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
         basalt::log::error("basalt", "dense_tc_pair: types %d/%d n_in %d not supported", t0, t1, n_in);
         std::exit(1);
     }
+    const PairMat m0{(const uint8_t*) w0, y0, t0, n_out0}, m1{(const uint8_t*) w1, y1, t1, n_out1};
+    if (t0 == 8 && t1 == 8 && n_in == 2048 && n_out0 % 16 == 0 && n_out1 % 16 == 0) {
+        launch_q8_tiles(m0, m1, x_q8_1, ncols, (cudaStream_t) stream);
+        opt_in_check(cudaGetLastError(), "dense_tc_pair");
+        return;
+    }
     int smem = 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
     static std::atomic<bool> attr[64];
     const int dev = opt_in_device("dense_tc_pair");
@@ -1753,7 +1866,6 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
     if (occ < 1) occ = 1;
     const int ntiles = (n_out0 + 15) / 16 + (n_out1 + 15) / 16;
     const int grid = ntiles < occ * sm_count() ? ntiles : occ * sm_count();
-    const PairMat m0{(const uint8_t*) w0, y0, t0, n_out0}, m1{(const uint8_t*) w1, y1, t1, n_out1};
     launch_pdl(kern, dim3((unsigned) grid), dim3(256), (size_t) smem, (cudaStream_t) stream, m0, m1,
                (const uint8_t*) x_q8_1, n_in, ncols);
     const cudaError_t e = cudaGetLastError();

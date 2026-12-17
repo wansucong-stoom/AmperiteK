@@ -86,6 +86,25 @@ __device__ __forceinline__ float sum_scatter(float (&v)[M], int lane) {
     return r;
 }
 
+// Give each butterfly stage a fixed input span and two compile-time indices.
+template <int H, int M>
+__device__ __forceinline__ float scatter_stage(float (&v)[M], int lane) {
+    constexpr int mask = 32 * H / M;
+    const bool up = (lane & mask) != 0;
+#pragma unroll
+    for (int i = 0; i < H; ++i) {
+        const float a = v[i], b = v[i + H];
+        v[i] = (up ? b : a) + __shfl_xor_sync(0xffffffff, up ? a : b, mask);
+    }
+    if constexpr (H > 1) return scatter_stage<H / 2>(v, lane);
+    else {
+        float r = v[0];
+#pragma unroll
+        for (int m = 16 / M; m; m >>= 1) r += __shfl_xor_sync(0xffffffff, r, m);
+        return r;
+    }
+}
+
 // ---- the layout
 
 // One block of NB threads per row: the row is read whole, then written back in the other layout.
@@ -488,7 +507,7 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
             }
         }
         // lane L holds c of column (L / (16 / P)) % P when L < 16, and lane L + 16 its half-width
-        const float cs = sum_scatter<2 * P>(v, lane);
+        const float cs = NB == 64 && P == 8 ? scatter_stage<P>(v, lane) : sum_scatter<2 * P>(v, lane);
         const float ws = __shfl_xor_sync(0xffffffff, cs, 16);
         const int col = (lane / (16 / P)) % P;
         // the rounding of both sides is far inside the 1/16 margin (see the header)
