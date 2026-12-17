@@ -408,17 +408,17 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
 #pragma unroll
             for (int r = wp; r < R; r += 4) copy(r, lane);
             if (wp == 0) copy(lane / 2, 32 + (lane & 1));
-            return;
-        }
-        for (int q = tid; q < R * NU; q += NT) {
-            const int r = q / NU, k = q - r * NU;
-            const int row = min(tile * R + r, n_out - 1);
-            const uintptr_t src = (uintptr_t) (w + (size_t) row * row_bytes + (size_t) c * CB);
-            const uintptr_t a0 = src & ~(uintptr_t) 15;
-            if (k * 16 < (int) (src - a0) + CB)
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                             ::"r"((unsigned) __cvta_generic_to_shared(dst + r * RS + 16 * k)), "l"(a0 + 16 * k)
-                             : "memory");
+        } else {
+            for (int q = tid; q < R * NU; q += NT) {
+                const int r = q / NU, k = q - r * NU;
+                const int row = min(tile * R + r, n_out - 1);
+                const uintptr_t src = (uintptr_t) (w + (size_t) row * row_bytes + (size_t) c * CB);
+                const uintptr_t a0 = src & ~(uintptr_t) 15;
+                if (k * 16 < (int) (src - a0) + CB)
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                                 ::"r"((unsigned) __cvta_generic_to_shared(dst + r * RS + 16 * k)), "l"(a0 + 16 * k)
+                                 : "memory");
+            }
         }
     };
     auto commit = [] { asm volatile("cp.async.commit_group;\n" ::: "memory"); };
