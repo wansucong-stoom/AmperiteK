@@ -4,10 +4,11 @@
 //
 // A case is a context under a capacity (the engine's --max-context; max_blocks = capacity / 4 + 2, and without an
 // active-block count the dispatch follows it), with consecutive queries at the context's end so that the tail block
-// holds 0 to 3 cells.  Six score sets per case: continuous, 64 levels (many ties at the threshold), all equal with the
+// holds 0 to 3 cells.  Six base score sets: continuous, 64 levels (many ties at the threshold), all equal with the
 // tail block scored as any other (the rule's ties go to the lowest index), all equal below the tail block, rising
 // with the block index (the best blocks are the context's last: every merge of the partitioned select keeps its last
-// list) and one 4096-block partition above the others (its blocks are the selection).  The dispatch is called as a
+// list) and one 4096-block partition above the others (its blocks are the selection). Wide decode also checks the
+// compact radix boundary, tied partial blocks, signed zeros and non-finite scores. The dispatch is called as a
 // decode window calls it (no block count) and as the prompt path does (with the call's largest block count); the
 // prompt path's call also runs the partitioned select, with the scratch of the whole call and with the scratch of
 // three queries (the call in slices), on every set that scores the tail block as the scorers do (far above the
@@ -25,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -44,6 +46,8 @@ std::vector<int32_t> cpu_cells(const float* scores, const int32_t* step, int64_t
     for (int32_t i = 0; i < n_blocks; ++i) blocks[(size_t) i] = i;
     if (n_cells > width) {
         std::sort(blocks.begin(), blocks.end(), [&](int32_t a, int32_t b) {
+            if (std::isnan(scores[a])) return std::isnan(scores[b]) && a < b;
+            if (std::isnan(scores[b])) return true;
             if (scores[a] == scores[b]) return a < b;
             return scores[a] > scores[b];
         });
@@ -74,12 +78,14 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
     }
     std::mt19937 rng((uint32_t) (ctx * 31 + capacity));
     std::normal_distribution<float> nd(0.f, 1.f);
-    constexpr int kSets = 6;
+    constexpr int kBase = 6, kSets = 15;
+    const int nsets = !counted && nq <= 8 && max_blocks > 33792 ? kSets : kBase;
     const char* const set_names[kSets] = {"continuous", "64 levels", "equal scores", "equal below the tail", "rising",
-                                          "one partition"};
+                                          "one partition", "1023 prefixes", "1024 prefixes", "1025 prefixes",
+                                          "partial tie", "non-finite", "negative", "large", "low edge", "high edge"};
     const bool tail_raised[kSets] = {true, true, false, true, true, true};
     std::vector<float> sets[kSets];
-    for (auto& v : sets) v.resize((size_t) (nq * max_blocks));
+    for (int j = 0; j < nsets; ++j) sets[j].resize((size_t) (nq * max_blocks));
     std::vector<float>&scores = sets[0], &tied = sets[1], &equal = sets[2], &level = sets[3], &rising = sets[4], &one = sets[5];
     for (int64_t i = 0; i < nq; ++i) {
         const int32_t* st = steps.data() + i * k::kStepCount;
@@ -88,7 +94,8 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
         // the tail block as the scorers leave it: far above the others when it holds cells
         const bool tail = st[k::kStepNKv] % s.idx_block != 0;
         if (tail) row[st[k::kStepNBid]] += 1e9f;
-        const int64_t mid = st[k::kStepNBid] / 2 / 4096 * 4096;   // the first block of the partition the last set raises
+        const int64_t mid = st[k::kStepNBid] / 2 / 4096 * 4096;
+        const int64_t blocks = st[k::kStepNBid] + (int) tail;
         for (int64_t b = 0; b < max_blocks; ++b) {
             const size_t at = (size_t) (i * max_blocks + b);
             const bool is_tail = tail && b == st[k::kStepNBid];
@@ -97,6 +104,22 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
             level[at] = is_tail ? row[b] : 0.25f;
             rising[at] = is_tail ? row[b] : (float) b * 0.5f - 1000.0f;
             one[at] = is_tail ? row[b] : row[b] + (b >= mid && b < mid + 4096 ? 100.0f : 0.0f);
+            if (nsets > kBase) {
+                // A shared high half and distinct low halves, including the last block.
+                for (int j = 0; j < 3; ++j)
+                    sets[6 + j][at] = b >= blocks - 1023 - j ? 1.f + (float) ((b * 1129) % 65536) / 8388608.f : -1.f;
+                sets[9][at] = is_tail || b % 79 == 0 ? 2.f : -1.f;
+                const float inf = std::numeric_limits<float>::infinity();
+                sets[10][at] = b % 257 == 0 ? inf : b % 257 == 1 ? -inf : b % 257 == 2 ? 0.f :
+                               b % 257 == 3 ? -0.f : std::numeric_limits<float>::quiet_NaN();
+                // Force both outlying bins and put the cut on either side of each interior boundary.
+                sets[11][at] = -1.f - std::abs(row[b]);
+                sets[12][at] = 4096.f * (1.f + std::abs(row[b]));
+                const int64_t span = st[k::kStepWidth] / s.idx_block + (i % 4) - 1;
+                const float sign = b >= blocks - span ? 1.f : -1.f;
+                sets[13][at] = 0x1.1p-5f + sign * (1 + b % 31) * 0x1p-24f;
+                sets[14][at] = 0x1.fp10f + sign * (1 + b % 31) * 0x1p-9f;
+            }
         }
     }
     const int64_t active = counted ? steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1 : -1;
@@ -122,15 +145,14 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
         cudaFree(ids_part);
         cudaFree(d_part);
     };
-    // the queries of `got` whose cells are the reference's, -1 when one of the three checked on the CPU is not the
-    // CPU's selection
+    // Check every decode row against the CPU and sample three rows for larger batches.
     auto matches = [&](const std::vector<float>& sc, const std::vector<int32_t>& got, const char* what) -> int64_t {
         int64_t n = 0;
         for (int64_t i = 0; i < nq; ++i) {
             const int32_t* step = steps.data() + i * k::kStepCount;
             const int64_t w = step[k::kStepWidth];
             n += std::equal(a.begin() + i * cap, a.begin() + i * cap + w, got.begin() + i * cap);
-            if (i == 0 || i == nq / 2 || i == nq - 1) {
+            if (nq <= 8 || i == 0 || i == nq / 2 || i == nq - 1) {
                 const auto expected = cpu_cells(sc.data() + i * max_blocks, step, s.idx_block);
                 if (expected.size() != (size_t) w || !std::equal(expected.begin(), expected.end(), got.begin() + i * cap)) {
                     std::fprintf(stderr, "CPU Top-k mismatch (%s): context %lld, query %lld\n", what, (long long) ctx,
@@ -144,7 +166,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
     // per set: the queries the dispatched kernel and the partitioned select return as the reference does
     int64_t same_new[kSets], same_part[kSets];
     bool failed = false;
-    for (int set = kSets - 1; set >= 0 && !failed; --set) {   // the continuous set last: it stays in d_scores for the timing
+    for (int set = nsets - 1; set >= 0 && !failed; --set) {   // the continuous set last: it stays in d_scores for the timing
         const std::vector<float>& sc = sets[set];
         ck(cudaMemcpy(d_scores, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice), "upload");
         ck(cudaMemset(ids_ref, 0xff, a.size() * 4), "memset");
@@ -235,7 +257,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
     free_buffers();
     bool ok = true;
     std::string sets_line;
-    for (int set = 0; set < kSets; ++set) {
+    for (int set = 0; set < nsets; ++set) {
         ok = ok && same_new[set] == nq && same_part[set] == nq;
         sets_line += std::string(set ? ", " : "") + set_names[set] + " " + std::to_string(same_new[set]);
         if (counted && tail_raised[set]) sets_line += "+" + std::to_string(same_part[set]);
@@ -246,6 +268,14 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
                 (long long) max_blocks, (long long) nq, counted ? "with their block count" : "without a block count",
                 t_ref, t_new, t_ref / t_new);
     if (counted) std::printf(", partitioned %.3f ms (%.1fx)", t_part, t_ref / t_part);
+    int64_t logical_bytes = 0;
+    for (int64_t i = 0; i < nq; ++i) {
+        const auto* step = steps.data() + i * k::kStepCount;
+        const int64_t cells = step[k::kStepNKv], width = step[k::kStepWidth];
+        logical_bytes += width * sizeof(int32_t);
+        if (cells > width) logical_bytes += (cells + s.idx_block - 1) / s.idx_block * sizeof(float);
+    }
+    std::printf(", %.2f logical GB/s", logical_bytes * 1e-6 / t_new);
     std::printf("; identical ids (dispatched%s): %s\n", counted ? "+partitioned" : "", sets_line.c_str());
     return ok;
 }
@@ -274,6 +304,8 @@ int main(int argc, char** argv) {
             ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call
             ok = run_case(c[0], 64, 3, c[1], true) && ok;     // the prompt path's
         }
+        for (int nq = 1; nq <= 8; ++nq) ok = run_case(159842, nq, 3, 262144, false) && ok;
+        for (const int ctx : {2051, 2052, 4097, 524289}) ok = run_case(ctx, 8, 3, 1048576, false) && ok;
         for (const int64_t deep : {4194000, 4194400, 4300003}) ok = run_case(deep, 12, 3, 4300004, true) && ok;
         std::printf("%s\n", ok ? "qsa_topk_parity: PASS" : "qsa_topk_parity: FAIL");
         return ok ? 0 : 1;

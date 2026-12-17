@@ -570,18 +570,16 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     }
 }
 
-// ---- a query with more blocks than the register kernel holds (contexts past 4 * 1024 * TK_PER cells): the register
-// kernel's threads, per-warp histograms and warp scans, with each key read from memory again on every pass.  A
-// histogram has no order, so on the four radix passes thread t reads blocks t, t + 1024, ...: a warp reads 32
-// neighbours at a time.  The cells are emitted ascending in the order (warp, row, lane): warp w holds the `per` rows
-// of 32 consecutive blocks from block w * 32 * per.  block_topk_kernel's selection rule (radix threshold, ties to the
-// lowest index): identical ids.
+// ---- A query beyond the register kernel's capacity. The histogram passes read consecutive scores per warp.
+// Emit in (warp, row, bit) order so ties keep the lowest indices, as in block_topk_kernel.
 __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                int64_t cap, int32_t* __restrict__ ids) {
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
     __shared__ int s_digit, s_above;
+    __shared__ unsigned narrow[TK_T];
+    __shared__ int filled;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
@@ -592,90 +590,164 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         return;
     }
     const float* sc = scores + qi * max_blocks;
-    const int64_t nb = n_bid + 1;
-    const int64_t per = (nb + TK_T - 1) / TK_T;       // rows of 32 blocks per warp
+    const int nb = (int) ((n_kv + R - 1) / R);
+    const int per = (nb + TK_T - 1) / TK_T;
     auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
     uint32_t prefix = 0;
     int above = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
+    // Group positive scores by exponent and four mantissa bits. Either outer bin restarts the
+    // exact byte search, including negative and non-finite keys.
+    constexpr int base = 0xbd000000u >> 19;   // order_key(2^-5)
+    int tied_n = 0;
+    bool packed = false;
+    unsigned mask = 0;
+    for (int shift = 32; shift >= 0; shift -= 8) {
         for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
         __syncwarp();
-        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (int64_t b = t; b < nb; b += TK_T) {
-            const int w = weight(b);
-            if (w == 0) continue;
-            const uint32_t k = order_key(sc[b]);
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], w);
+        if (shift == 32) {
+#pragma unroll 4
+            for (int b = t; b < nb; b += TK_T) {
+                const uint32_t k = order_key(sc[b]);
+                const int digit = min(255, max(0, (int) (k >> 19) - base));
+                atomicAdd(&hist[warp][digit], weight(b));
+            }
+        } else if (packed) {
+            if (t < tied_n) {
+                const unsigned pair = narrow[t];
+                const unsigned k = (prefix & 0xff000000u) | (pair & 0xffffffu);
+                if ((k & mask) == prefix) atomicAdd(&hist[warp][(k >> shift) & 255u], (int) (pair >> 24));
+            }
+        } else {
+            // The common high byte is implicit. Store the block weight in its place.
+            const bool save = shift <= 16 && shift > 0 && tied_n <= TK_T;
+#pragma unroll 4
+            for (int b = t; b < nb; b += TK_T) {
+                const uint32_t k = order_key(sc[b]);
+                if ((k & mask) == prefix) {
+                    const int w = weight(b);
+                    atomicAdd(&hist[warp][(k >> shift) & 255u], w);
+                    if (save) narrow[atomicAdd(&filled, 1)] = (k & 0xffffffu) | ((unsigned) w << 24);
+                }
+            }
+            packed = save;
         }
         __syncthreads();
-        if (t < 256) {                                // fold the warps' histograms into warp 0's
+        if (t < 256) {
             int sum = 0;
-            for (int w2 = 0; w2 < TK_T / 32; ++w2) sum += hist[w2][t];
+            for (int w = 0; w < TK_T / 32; ++w) sum += hist[w][t];
             hist[0][t] = sum;
         }
         __syncthreads();
-        if (warp == 0) choose_topk_digit(hist[0], width, above, s_digit, s_above);
+        if (warp == 0) {
+            choose_topk_digit(hist[0], width, above, s_digit, s_above);
+            __syncwarp();
+            if (!packed && lane == 0) {
+                filled = 0;
+                // Only the last block can be partial, so rounding up counts the blocks exactly.
+                s_gt[0] = (hist[0][s_digit] + R - 1) / R;
+            }
+        }
         __syncthreads();
-        prefix |= (uint32_t) s_digit << shift;
+        if (!packed && shift != 0) tied_n = s_gt[0];
+        if (shift == 32) {
+            if (s_digit == 0 || s_digit == 255) continue;
+            prefix = (unsigned) (s_digit + base) << 19;
+            mask = 0xfff80000u;
+            shift = 24;   // the next byte starts at bit 16 and overlaps five known bits
+        } else {
+            prefix |= (unsigned) s_digit << shift;
+            mask = 0xffffffffu << shift;
+        }
         above = s_above;
-        __syncthreads();
     }
     const uint32_t thr = prefix;
     const int eq_budget = (int) (width - above);      // cells equal to thr that fit, lowest index first
-    const int64_t w0 = (int64_t) warp * 32 * per;
+    const int w0 = warp * 32 * per;
+    const int rows = min(per, (nb - w0 + 31) / 32);
+    // The histogram is dead. Keep a warp's two rank masks there until its exclusive offsets are known.
     int gt = 0, eq = 0;
-    for (int64_t b = w0 + lane; b < nb && b < w0 + 32 * per; b += 32) {
-        const int w = weight(b);
-        if (w == 0) continue;
-        const uint32_t k = order_key(sc[b]);
-        if (k > thr) gt += w;
-        else if (k == thr) eq += w;
+#pragma unroll 4
+    for (int r = 0; r < rows; ++r) {
+        const int b = w0 + 32 * r + lane;
+        const uint32_t k = b < nb ? order_key(sc[b]) : 0u;
+        const unsigned higher = __ballot_sync(0xffffffffu, b < nb && k > thr);
+        const unsigned tied = __ballot_sync(0xffffffffu, b < nb && k == thr);
+        if (lane == 0 && r < 128) {
+            hist[warp][r] = (int) higher;
+            hist[warp][128 + r] = (int) tied;
+        }
+        gt += __popc(higher);
+        eq += __popc(tied);
     }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        gt += __shfl_xor_sync(0xffffffffu, gt, o);
-        eq += __shfl_xor_sync(0xffffffffu, eq, o);
-    }
+    __syncthreads();   // all warps have finished reading the radix count in s_gt[0]
     if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
     __syncthreads();
-    if (t == 0) {                                     // per warp: the selected cells and the tied cells before it
-        int eb = 0, sb = 0;
-        for (int w2 = 0; w2 < TK_T / 32; ++w2) {
-            const int g2 = s_gt[w2], e2 = s_eq[w2];
-            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
-            s_gt[w2] = sb;
-            s_eq[w2] = eb;
-            sb += g2 + take;
-            eb += e2;
+    if (warp == 0) {
+        int g = s_gt[lane], e = s_eq[lane];
+        const int mine_g = g, mine_e = e;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int a = __shfl_up_sync(0xffffffffu, g, o);
+            const int b = __shfl_up_sync(0xffffffffu, e, o);
+            if (lane >= o) { g += a; e += b; }
         }
+        s_gt[lane] = g - mine_g;
+        s_eq[lane] = e - mine_e;
     }
     __syncthreads();
-    int run_sel = s_gt[warp], run_eq = s_eq[warp];
-    for (int64_t r0 = w0; r0 < nb && r0 < w0 + 32 * per; r0 += 32) {
-        const int64_t b = r0 + lane;
-        const int w = b < nb ? weight(b) : 0;
-        const uint32_t k = w ? order_key(sc[b]) : 0u;
-        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
-        int pe = my_eq;                               // tied cells up to and with this lane
+    int run_gt = s_gt[warp], run_eq = s_eq[warp];
+    // Transpose the ballots. Each lane now owns a row and emits only its selected blocks.
+    for (int i = 0; i < min(rows, 128); i += 32) {
+        const int r = i + lane;
+        const unsigned higher = r < rows ? (unsigned) hist[warp][r] : 0u;
+        const unsigned tied = r < rows ? (unsigned) hist[warp][128 + r] : 0u;
+        // A group contains at most 1024 blocks, so its two counts can share a scan.
+        const unsigned mine = __popc(higher) + (__popc(tied) << 16);
+        unsigned sum = mine;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, pe, o);
-            if (lane >= o) pe += y;
+            const unsigned v = __shfl_up_sync(0xffffffffu, sum, o);
+            if (lane >= o) sum += v;
         }
-        const int left = eq_budget - (run_eq + pe - my_eq);
-        const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
-        const int my_sel = my_gt + take;
-        int ps = my_sel;
+        const unsigned prior = sum - mine, total = __shfl_sync(0xffffffffu, sum, 31);
+        const int eq_before = R * (run_eq + (int) (prior >> 16));
+        int pos = R * (run_gt + (int) (prior & 65535u)) + min(eq_before, eq_budget);
+        int left = eq_budget - eq_before;
+        unsigned hits = higher | (left > 0 ? tied : 0u);
+        while (hits) {
+            const int bit = __ffs(hits) - 1;
+            const int b = w0 + 32 * r + bit;
+            int count = weight(b);
+            hits &= hits - 1;
+            if (tied & (1u << bit)) {
+                count = min(count, left);
+                left -= count;
+                if (!left) hits &= higher;
+            }
 #pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, ps, o);
-            if (lane >= o) ps += y;
+            for (int c = 0; c < R; ++c)
+                if (c < count) out[pos + c] = b * R + c;
+            pos += count;
         }
-        int32_t* dst = out + run_sel + ps - my_sel;
-        for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
-        run_eq += __shfl_sync(0xffffffffu, pe, 31);
-        run_sel += __shfl_sync(0xffffffffu, ps, 31);
+        run_gt += (int) (total & 65535u);
+        run_eq += (int) (total >> 16);
+    }
+    // Beyond the mask capacity, read a row again and immediately emit it.
+    const unsigned before = (1u << lane) - 1u;
+    for (int r = 128; r < rows; ++r) {
+        const int b = w0 + 32 * r + lane;
+        const uint32_t k = b < nb ? order_key(sc[b]) : 0u;
+        const unsigned higher = __ballot_sync(0xffffffffu, b < nb && k > thr);
+        const unsigned tied = __ballot_sync(0xffffffffu, b < nb && k == thr);
+        // Only the last block can be partial, so every predecessor has R cells.
+        if ((higher | tied) & (1u << lane)) {
+            const int pe = R * (run_eq + __popc(tied & before));
+            const int start = R * (run_gt + __popc(higher & before)) + min(pe, eq_budget);
+            const int count = (higher & (1u << lane)) ? weight(b) : min(weight(b), eq_budget - pe);
+            for (int c = 0; c < count; ++c) out[start + c] = (int32_t) (b * R + c);
+        }
+        run_gt += __popc(higher);
+        run_eq += __popc(tied);
     }
 }
 
