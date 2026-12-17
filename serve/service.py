@@ -23,7 +23,7 @@ from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.util.lazy import Lazy
 from serve.models import Dialect, dialect_for
-from serve.prompt import CTX_SLACK, REPLY_KEY, PromptText, overflow_error, room_error
+from serve.prompt import CTX_SLACK, REPLY_KEY, PromptReply, PromptText, overflow_error, room_error
 from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_strings
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision
@@ -1780,7 +1780,7 @@ class Service:
         reused0 = None                                  # reused prefix of the request's first engine run
         prompt_ms0 = None                               # the first engine run's prompt read time
         timings, before = None, None                    # this request's timings; the engine's `last` before it
-        raw_ids = []                                    # every generated id (--debug)
+        raw_ids = []                                    # the reply's exact ids, including server-written delimiters
         emb = getattr(self.embeddings, "path", None)
         # identity token: only a DONE line replaces engine.last, so a request without one records no stale figures
         engine_last0 = getattr(self.engine, "last", None)
@@ -1942,7 +1942,7 @@ class Service:
                                                    session=session, **more) if emb \
                             else self.engine.generate(prompt, cap, pass_sampling, cancel, session=session, **more)
                         n_pass0 = n
-                        seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
+                        wrap, leaving = False, False   # budget reached; consumer left
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
                         looped = False                  # the wrap is for a repeated token or code-block limit, not the budget
                         loop_reason = ""                # human-readable reason for the loop/stagnation wrap log line
@@ -2019,7 +2019,6 @@ class Service:
                                     raw_ids.append(t)
                                     break
                                 raw_ids.append(t)
-                                seg.append(t)
                                 if parser.state == "reasoning":
                                     run_n = run_n + 1 if t == run_id else 1
                                     run_id = t
@@ -2260,6 +2259,7 @@ class Service:
                             force = None
                             if max_new - n - len(extra) < 1:
                                 break                   # no room for the call: "length"
+                        seg_n = n - n_pass0
                         for t in extra:
                             n += 1
                             raw_ids.append(t)
@@ -2294,8 +2294,15 @@ class Service:
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
-                        base_len = len(prompt.ids()) if isinstance(prompt, PromptText) else len(prompt)
-                        prompt = prompt + seg + extra
+                        if isinstance(prompt, PromptReply) or (
+                                isinstance(prompt, PromptText) and prompt.n is not None and not prompt.tail
+                                and not emb and getattr(self.engine, "takes_reply_ids", False)):
+                            # Keep the engine's text boundaries and append the reply as exact token ids.
+                            base_len = len(prompt)
+                            prompt = PromptReply(ids, raw_ids.copy())
+                        else:
+                            base_len = len(prompt.ids()) if isinstance(prompt, PromptText) else len(prompt)
+                            prompt = prompt + raw_ids[n_pass0:]
                         # the engine takes no turn checkpoint inside the reply this prompt now carries
                         reply_at = base_len if reply_at is None else reply_at
                         sampling = {**(sampling or {}), REPLY_KEY: reply_at}
@@ -2303,7 +2310,7 @@ class Service:
                             if resumed or quoted:
                                 gprompt0 = gprompt0 if gprompt0 is not None else base_len
                             elif opens or forced_here:
-                                gprompt0 = base_len + len(seg) + close_n
+                                gprompt0 = base_len + seg_n + close_n
                             else:
                                 gprompt0 = None
                             if gprompt0 is not None and 0 < gprompt0 < len(prompt):

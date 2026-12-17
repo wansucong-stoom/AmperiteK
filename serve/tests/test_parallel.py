@@ -16,7 +16,7 @@ from unittest import mock
 from serve.frontend import ChatTemplate
 from serve.engine.process import ProcessEngine
 from serve.handler import serve
-from serve.prompt import REPLY_KEY
+from serve.prompt import REPLY_KEY, PromptReply, PromptText
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -95,7 +95,7 @@ def reader():
         lines.put(l)
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
-print("INFO engine=0.0.1" + (" text_prompt=1" if fit >= 2 else "") + (f" batch_slots={fit}" if fit >= 2 else "") +
+print("INFO engine=0.0.1" + (f" text_prompt=1 batch_slots={fit}" if fit else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (" slot0_solo=1" if s0 else "") +
       (" solo_any_slot=1" if s0 and "--soloany" in args else "") + (" continuous=1" if "--continuous" in args else ""), flush=True)
 print(f"READY {ready} stop", flush=True)
@@ -123,6 +123,8 @@ def lp_fields(t, k):
 stopped = set()      # BSTOPped slots: they end "cancel"
 wins = {}            # slot -> its windows so far (--windows: BDONE and DONE say how many windows the run took)
 def window():        # one batch window: every active slot one token
+    if fail and len(active) < 2:
+        return                         # wait for the second admission instead of racing the HTTP clients
     if fail and len(active) >= 2:     # as the engine: the reason on stdout, then exit code 1
         print("ERR verify batch: layer 34 never rang (graph finished)", flush=True)
         sys.stdout.flush()
@@ -440,6 +442,70 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(freed.read_text().split(), ["PFREE"])
         self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines()], ["GEN"])
 
+    def _budget_continuation(self, slots, continuous):
+        self.start(slots, slot_cache=True, slot0_solo=True, solo_any=True, continuous=continuous)
+        tok = ByteTokenizer()
+        prompt = PromptText(tok, "검토 💬<|im_start|>assistant\n<think>\n", clip=True)
+        base = tok.encode(prompt.text, parse_special=True)
+        with mock.patch.object(self.engine, "_send", wraps=self.engine._send) as send, \
+                mock.patch.object(prompt, "ids", wraps=prompt.ids) as tokenize:
+            result = list(self.svc.run(prompt, True, None, 128, {"temperature": 0, "reasoning_budget_tokens": 4},
+                                       threading.Event(), session="one"))
+        done = result[-1][1]
+        self.assertEqual((done["finish"], done["prompt_tokens"]), ("stop", len(base)))
+        lines = [args[0] for args, _ in send.call_args_list]
+        runs = [line for line in lines if line.startswith(("BGEN ", "SGEN "))]
+        self.assertEqual(len(runs), 2)
+        self.assertIn(f" reply={len(base)} ", runs[1])
+        self.assertEqual([s for s in lines if s.startswith("PFREE ")], ["PFREE 1", "PFREE 2"])
+        if slots == 1:
+            tokenize.assert_not_called()
+            expected = list(b"ok, \n</think>\n\n")
+            self.assertEqual(runs[1].split()[-1], "#2+" + ",".join(map(str, expected)))
+        else:
+            self.assertTrue(tokenize.called)
+            self.assertEqual(runs[1].split()[-1], "#2")  # PMATCH must include the reply
+
+    def test_budget_continues_with_exact_ids_in_one_slot(self):
+        self._budget_continuation(1, True)
+
+    def test_budget_continues_with_exact_ids_in_solo_generation(self):
+        self._budget_continuation(1, False)
+
+    def test_budget_matches_the_full_prompt_across_slots(self):
+        self._budget_continuation(2, True)
+
+    def test_continuation_rejects_a_changed_base_count_and_frees_the_handle(self):
+        from serve.engine.errors import EngineError
+
+        self.start(1, continuous=True)
+        prompt = PromptText(ByteTokenizer(), "abc")
+        prompt.set_counted(4, 8)
+        with mock.patch.object(self.engine, "_send", wraps=self.engine._send) as send:
+            with self.assertRaisesRegex(EngineError, "prompt token count changed"):
+                list(self.engine.generate(PromptReply(prompt, [65]), 7, {}, threading.Event()))
+        self.assertEqual([args[0] for args, _ in send.call_args_list], ["PFREE 1"])
+
+    def test_cancelled_continuation_does_not_leak_its_suffix_to_the_next_session(self):
+        self.start(1, continuous=True, slot_cache=True, multi=1)
+        e = self.engine
+        base = PromptText(ByteTokenizer(), "LONGREPLY")
+        base.set_counted(len(base.text), 32)
+        cancel = threading.Event()
+        with mock.patch.object(e, "_send", wraps=e._send) as send:
+            stream = e.generate(PromptReply(base, list(b"ok, ")), 32, {}, cancel, session="a")
+            try:
+                self.assertEqual(next(stream), ord("l"))
+                cancel.set()
+            finally:
+                stream.close()
+            other = e.generate(PromptText(ByteTokenizer(), "short"), 32, {}, threading.Event(), session="b")
+            self.assertEqual([t for t in other if t is not None], list(b"ok, done.") + [257])
+        lines = [args[0] for args, _ in send.call_args_list]
+        self.assertEqual([s.split()[-1] for s in lines if s.startswith("BGEN ")], ["#1+111,107,44,32", "#2"])
+        self.assertEqual([s for s in lines if s.startswith("PFREE ")], ["PFREE 1", "PFREE 2"])
+        self.assertEqual(e.slot_owner, {0: "b"})
+
     def test_a_prompt_over_the_context_is_refused_before_the_stream_starts(self):
         self.start(2, ready=1024)
         for stream in (False, True):
@@ -738,7 +804,8 @@ class ParallelService(unittest.TestCase):
         # the slot holds the prompt and every token fed: all of the reply but its last token. The engine says which
         # slot covers the next turn's prompt, and the pick follows it
         nxt = a + first[:-1] + [10, 11]
-        handle, n = self.engine._hold_prompt(nxt, None)
+        held, n = self.engine._hold_prompt(nxt, None)
+        handle = held["handle"]
         with self.engine.ctl:
             meet = self.engine._meet(handle, self.engine.gen)
         self.engine._send(f"PFREE {handle}")
@@ -751,7 +818,7 @@ class ParallelService(unittest.TestCase):
     def test_a_failed_window_names_its_error(self):
         # a batch window fails while every request reads its own slot's lines, so no request reads the engine's ERR
         # line before it exits; the death note gives it instead of a guess
-        self.start(2, fail=True)
+        self.start(2, fail=True, continuous=True)
         errors = []
 
         def go(t):
@@ -763,7 +830,6 @@ class ParallelService(unittest.TestCase):
         threads = [threading.Thread(target=go, args=(t,)) for t in ("first question LONGREPLY", "second question")]
         for th in threads:
             th.start()
-            time.sleep(0.05)
         for th in threads:
             th.join(30)
         self.assertEqual(len(errors), 2, errors)
@@ -782,7 +848,8 @@ class ParallelService(unittest.TestCase):
             reply.close()
         slot = next(b for b, owner in e.slot_owner.items() if owner == "a")
         host = e.slot_held[slot]  # PMATCH also refreshes the host's idle-slot counts.
-        handle, _ = e._hold_prompt(prompt + list(b"ok, done.") + [10], None)
+        held, _ = e._hold_prompt(prompt + list(b"ok, done.") + [10], None)
+        handle = held["handle"]
         try:
             with e.ctl:
                 match = e._meet(handle, e.gen)
@@ -1393,6 +1460,44 @@ class SessionAffinity(PickSlot):
 class RestartRaces(unittest.TestCase):
     """Concurrent engine restarts must neither deadlock _hold_prompt nor reuse a stale-generation slot."""
 
+    def test_free_after_a_restart_targets_the_process_that_owned_the_prompt(self):
+        e = ProcessEngine("unused", [], lazy=True)
+        e.prompt_lock, e.wlock = threading.Lock(), threading.Lock()
+        e.prompt_q, e.proc, e.gen = mock.Mock(), mock.Mock(), 1
+        e.prompt_q.get.return_value = "PROMPT 1 3"
+        e.alive = lambda: True
+        e._generate_batched = lambda *a, **kw: iter([65])
+        owner, send = e.proc, e._send
+
+        def restart(text, **kwargs):
+            e.proc, e.wlock, e.gen = mock.Mock(), threading.Lock(), 2
+            send(text, **kwargs)
+
+        e._send = restart
+        base = PromptText(ByteTokenizer(), "abc")
+        base.set_counted(3, 8)
+        self.assertEqual(list(e.generate_batched(PromptReply(base, [64]), 7, {}, threading.Event())), [65])
+        owner.stdin.write.assert_called_with("PFREE 1\n")
+        e.proc.stdin.write.assert_not_called()
+
+    def test_prompt_reply_from_a_replaced_process_cannot_free_a_new_handle(self):
+        from serve.engine.errors import EngineDied
+
+        e = ProcessEngine("unused", [], lazy=True)
+        e.prompt_lock, e.wlock = threading.Lock(), threading.Lock()
+        e.prompt_q, e.proc, e.gen = mock.Mock(), mock.Mock(), 1
+        base = PromptText(ByteTokenizer(), "abc")
+        base.set_counted(3, 8)
+
+        def restart(**kw):
+            e.prompt_q, e.proc, e.gen = mock.Mock(), mock.Mock(), 2
+            return "PROMPT 1 3"
+
+        e.prompt_q.get.side_effect = restart
+        with self.assertRaises(EngineDied):
+            e._hold_prompt(PromptReply(base, [65]), None)
+        e.proc.stdin.write.assert_not_called()
+
     def test_hold_prompt_raises_engine_died_when_engine_restarts_mid_wait(self):
         import io
         import queue
@@ -1454,7 +1559,7 @@ class RestartRaces(unittest.TestCase):
         e._send = sent.append
         e.alive = lambda: True
         e.eos_ids = lambda: set()
-        e._hold_prompt = lambda ids, emb: (1, len(ids))
+        e._hold_prompt = lambda ids, emb: ({"handle": 1, "gen": e.gen}, len(ids))
         e._meet = lambda handle, born: [0, 0]
 
         calls = [0]
@@ -1532,7 +1637,7 @@ class RestartRaces(unittest.TestCase):
         e._send = sent.append
         e.alive = lambda: True
         e.eos_ids = lambda: set()
-        e._hold_prompt = lambda ids, emb: (1, len(ids))
+        e._hold_prompt = lambda ids, emb: ({"handle": 1, "gen": e.gen}, len(ids))
 
         def fake_meet(handle, born):
             meet_calls[0] += 1

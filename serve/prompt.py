@@ -1,10 +1,12 @@
 """A prompt sent to the engine as text: the engine tokenizes it (GENT) instead of the server.
 
 `PromptText` stands where the id list used to: `len()` is the token count once the engine has said `PT` (before that
-an estimate, good for a status line only), `ids()` tokenizes in Python for the paths that need the ids (a second
-reply segment, engines that take ids), and `+` gives the id list those paths extend.
+an estimate, good for a status line only), `ids()` tokenizes in Python for paths that need the full id list,
+and `+` gives the list those paths extend. `PromptReply` carries the exact suffix for a continued text prompt.
 """
 from __future__ import annotations
+
+from itertools import chain
 
 from serve.engine.errors import split_err
 
@@ -88,17 +90,23 @@ class PromptText:
         """Character offsets of the body (normalized like slice bounds) -> their byte offsets in the UTF-8 text."""
         body = self.body
         n = len(body)
-        norm = {p: p if 0 <= p <= n else (n if p > n else max(n + p, 0)) for p in points}
+        points = sorted(set(points))
+        if not points:
+            return {}
+        if points[0] < 0 or points[-1] > n:
+            norm = {p: p if 0 <= p <= n else (n if p > n else max(n + p, 0)) for p in points}
+            offsets = self._byte_offsets(norm.values())
+            return {p: offsets[c] for p, c in norm.items()}
         if body.isascii():
-            return norm
+            return {p: p for p in points}
         offsets: dict[int, int] = {}
         pos = byte_off = 0
-        for p in sorted(set(norm.values())):
+        for p in points:
             if p > pos:
                 byte_off += len(body[pos:p].encode("utf-8"))
                 pos = p
             offsets[p] = byte_off
-        return {p: offsets[c] for p, c in norm.items()}
+        return offsets
 
     def byte_spans(self) -> list[tuple[int, int]]:
         """The plain spans as byte offsets into the UTF-8 text."""
@@ -114,8 +122,12 @@ class PromptText:
 
     def header_words(self) -> str:
         """The ` plain=a:b,...` and ` cut=c,...` words of the engine's PROMPT and GENT lines (empty when none)."""
-        spans, cuts = self.byte_spans(), self.byte_cuts()
-        return ((" plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else "") +
+        if not self.plain and not self.cuts:
+            return ""
+        # Segment boundaries also delimit the plain spans. Count each UTF-8 interval only once.
+        at = self._byte_offsets(chain(self.cuts, chain.from_iterable(self.plain)))
+        cuts = sorted({at[p] for p in self.cuts})
+        return ((" plain=" + ",".join(f"{at[a]}:{at[b]}" for a, b in self.plain) if self.plain else "") +
                 (" cut=" + ",".join(map(str, cuts)) if cuts else ""))
 
     def set_counted(self, n: int, max_new: int) -> None:
@@ -153,6 +165,16 @@ class PromptText:
             self.n = f["prompt"]
             return str(kv_room_error(message))
         return message
+
+
+class PromptReply:
+    """One pass of a reply continued with exact generated IDs after the engine-counted text."""
+    def __init__(self, base: PromptText, suffix: list[int]):
+        self.base = base
+        self.suffix = suffix
+
+    def __len__(self):
+        return len(self.base) + len(self.suffix)
 
 
 def tokens_known(prompt) -> bool:

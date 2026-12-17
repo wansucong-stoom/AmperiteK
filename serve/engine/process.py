@@ -123,7 +123,7 @@ from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
 from serve.engine.slots import AdmissionQueue
-from serve.prompt import REPLY_KEY, PromptText, kv_room_error, room_error
+from serve.prompt import REPLY_KEY, PromptReply, PromptText, kv_room_error, room_error
 from serve.util import vram
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT, unstamp
@@ -300,6 +300,11 @@ class ProcessEngine:
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
     quit_s = QUIT_S
+
+    @property
+    def takes_reply_ids(self):
+        # PMATCH sees only the held text. With several slots it needs the full reply to pick the right one.
+        return self.batch == 1 and self.info.get("text_prompt") == 1
 
     # `last`: figures of the last DONE line; per thread with batch slots, since requests run concurrently.
     @property
@@ -1557,8 +1562,7 @@ class ProcessEngine:
         self.progress = None
         self._reset_read()
         self._reset_windows()
-        handle, n = self._hold_prompt(ids, embeddings)
-        held = {"handle": handle, "gen": self.gen}      # the prompt on this engine process (a restart loses it)
+        held, n = self._hold_prompt(ids, embeddings)
         try:
             if isinstance(ids, PromptText):     # counted: an over-long prompt is refused here, before the stream starts
                 max_new = ids.settle(n, int(max_new), self.max_context)
@@ -1568,7 +1572,7 @@ class ProcessEngine:
         finally:
             if held["gen"] == self.gen and self.alive():
                 try:
-                    self._send(f"PFREE {held['handle']}")       # the engine drops the held prompt
+                    self._send(f"PFREE {held['handle']}", target=held["target"])
                 except EngineDied:
                     pass
 
@@ -1585,8 +1589,9 @@ class ProcessEngine:
         def attach(match: bool = True) -> None:       # the control lines are held: the prompt on this engine, and what its slots cover of it
             nonlocal handle, meet, epoch
             if held["gen"] != self.gen:             # the engine restarted while this request waited: hold it again
-                handle, _ = self._hold_prompt(ids, embeddings)
-                held.update(handle=handle, gen=self.gen)
+                new, _ = self._hold_prompt(ids, embeddings)
+                held.update(new)
+                handle = held["handle"]
                 meet, epoch = [], []
             if match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
@@ -1603,7 +1608,8 @@ class ProcessEngine:
             return n + len(extra)
 
         def ref() -> str:           # where a GEN line has its ids
-            return f"#{handle}" + ("+" + ",".join(str(int(t)) for t in extra) if extra else "")
+            more = ids.suffix + extra if isinstance(ids, PromptReply) else extra
+            return f"#{handle}" + ("+" + ",".join(str(int(t)) for t in more) if more else "")
 
         def meets() -> list[int]:   # what each slot still covers of the prompt: nothing once the slot changed
             return [m if e == self.slot_epoch[b] else 0 for b, (m, e) in enumerate(zip(meet, epoch))]
@@ -1851,9 +1857,10 @@ class ProcessEngine:
                             if held["gen"] == self.gen:
                                 # the engine holds a bounded number of prompts and newer requests' may have pushed this
                                 # one out while it waited: it is held again before the request asks again
-                                self._send(f"PFREE {handle}")
-                                handle, _ = self._hold_prompt(ids, embeddings)
-                                held["handle"] = handle
+                                self._send(f"PFREE {handle}", target=held["target"])
+                                new, _ = self._hold_prompt(ids, embeddings)
+                                held.update(new)
+                                handle = held["handle"]
                             continue
                         self._note_first_reused(first, last0)
                         cont = bool(self._ctl_result and self._ctl_result[1])
@@ -2014,20 +2021,25 @@ class ProcessEngine:
         self.slot_used[slot] = time.time()
 
     def _hold_prompt(self, ids, embeddings):
-        """Hand the engine the prompt once: its text to tokenize, or its ids (a picture's request, a continued one).
-        The engine answers at once, whatever it is doing. Returns (handle, tokens)."""
+        """Return a process-bound handle and the count including any reply suffix sent on the GEN line."""
+        reply = ids if isinstance(ids, PromptReply) else None
+        if reply is not None:
+            ids = reply.base
         with self.prompt_lock:                  # the answers come in the order the prompts were sent
             try:
-                with self.wlock:
+                lock = self.wlock
+                with lock:
                     q, gen, proc = self.prompt_q, self.gen, self.proc
+                    if self.wlock is not lock:
+                        raise EngineDied("the engine restarted while sending the prompt")
                     if isinstance(ids, PromptText):
                         body = ids.text
-                        self.proc.stdin.write(f"PROMPT {len(body.encode('utf-8'))}{ids.header_words()}\n{body}")
+                        proc.stdin.write(f"PROMPT {len(body.encode('utf-8'))}{ids.header_words()}\n{body}")
                     else:
-                        self.proc.stdin.write("PROMPTI" + (" img" if embeddings else "") + " " +
-                                              ",".join(str(int(t)) for t in ids) + "\n")
-                    self.proc.stdin.flush()
-            except (OSError, AttributeError):
+                        proc.stdin.write("PROMPTI" + (" img" if embeddings else "") + " " +
+                                         ",".join(str(int(t)) for t in ids) + "\n")
+                    proc.stdin.flush()
+            except (OSError, ValueError, AttributeError):
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
             silence = float(self.silence_s or 0)
             end = time.monotonic() + silence if silence else float("inf")
@@ -2040,6 +2052,8 @@ class ProcessEngine:
                         raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
                     if time.monotonic() >= end:
                         raise self._batch_timeout(proc, "the engine did not answer the held prompt") from None
+        if self.gen != gen or self.proc is not proc:
+            raise EngineDied("the engine restarted while holding the prompt")
         if line is None:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
         f = line.split()
@@ -2047,9 +2061,15 @@ class ProcessEngine:
             err = line[len("PROMPT ERR "):].strip()
             raise request_err(err, ids.explain(err) if isinstance(ids, PromptText) else None)
         try:
-            return int(f[1]), int(f[2])
+            handle, count = int(f[1]), int(f[2])
         except (IndexError, ValueError):
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
+        if reply is not None and count != ids.n:
+            if gen == self.gen:
+                self._send(f"PFREE {handle}", target=(proc, lock))
+            raise EngineError("the prompt token count changed while continuing a reply")
+        # A restart can reuse the same handle number between checking the generation and sending PFREE.
+        return {"handle": handle, "gen": gen, "target": (proc, lock)}, count + (len(reply.suffix) if reply is not None else 0)
 
     def _meet(self, handle: int, born: int) -> list[int]:
         """Per slot, the tokens of the held prompt its idle conversation covers (the engine's matching); the caller
@@ -2234,6 +2254,8 @@ class ProcessEngine:
     def _generate_once(self, ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session):
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
+        if isinstance(ids, PromptReply) and (embeddings or not self.takes_reply_ids):
+            ids = ids.base.ids() + ids.suffix
         text = ids if isinstance(ids, PromptText) else None
         if text is not None and (embeddings or not self.info.get("text_prompt")):
             ids, max_new = text.resolve(int(max_new), self.max_context)    # this engine takes ids

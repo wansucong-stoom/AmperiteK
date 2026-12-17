@@ -113,6 +113,11 @@ class TextPrompt(unittest.TestCase):
         self.assertEqual(prompt + [1], prompt.ids() + [1])
         self.assertEqual(len(prompt), len(prompt.ids()))
 
+    def test_header_byte_offsets_use_only_the_body_and_preserve_span_order(self):
+        prompt = PromptText(ByteTokenizer(), "a한💬\r\n고tail", [(2, 3), (-99, 2), (1, -1)], "tail",
+                            cuts=[3, -1, -99, 100, 2, 2, 3])
+        self.assertEqual(prompt.header_words(), " plain=4:8,0:4,1:10 cut=0,4,8,10,13")
+
     def test_primed_waits_for_the_count_and_replays_what_it_read(self):
         prompt = PromptText(ByteTokenizer(), "hi")
 

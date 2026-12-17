@@ -1,6 +1,6 @@
 # Vendored from Qwen/Qwen4-35B-A3B encoding_qwen4.py (Apache-2.0, Copyright Qwen; the license text is in THIRD_PARTY_LICENSES).
 # Pruned: the tokenizer protocol, the token, label and joined-string rendering and the token-id response parser are
-# removed; the segment encoder is unchanged.
+# removed; normalization makes shallow copies of the messages.
 """Qwen4 chat protocol encoder.
 
 Input  : OpenAI-compatible messages (+ optional ``tools``).
@@ -11,7 +11,6 @@ Output : an ordered list of ``EncodeSegment`` -- each a chunk of text tagged wit
 
 from __future__ import annotations
 
-import copy
 import json
 import re
 from dataclasses import dataclass
@@ -150,7 +149,8 @@ class Qwen4ChatEncoder:
         if preserve_thinking is None:
             preserve_thinking = True
 
-        msgs = copy.deepcopy(messages)
+        # Only top-level role and reasoning fields are rewritten. Nested tool calls and parts are read-only.
+        msgs = [m.copy() for m in messages]
 
         for m in msgs:
             # `developer` role is rendered as a system turn

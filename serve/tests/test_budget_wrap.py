@@ -6,10 +6,11 @@ import threading
 import unittest
 from pathlib import Path
 
+from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
-from serve.prompt import CTX_SLACK, PromptText
+from serve.prompt import CTX_SLACK, REPLY_KEY, PromptReply, PromptText
 from serve.service import WRAP_SOFT_MAX, Service
 from serve.util.text import ByteTokenizer
 
@@ -73,6 +74,44 @@ class HardEngine(WindowEngine):
 
 
 class BudgetWrap(unittest.TestCase):
+    def test_split_utf8_then_forced_call_preserves_each_pass_and_grammar_start(self):
+        tok = ByteTokenizer()
+        base = PromptText(tok, "질문\n<think>\n")
+        count = len(tok.encode(base.text))
+        thought = "한".encode()
+        opening = "<tool_call>\n<function=read>"
+        passes = []
+
+        class Run(MockEngine):
+            takes_reply_ids = True
+
+            def generate(self, prompt, max_new, sampling, cancel, **kwargs):
+                passes.append((prompt, dict(sampling)))
+                if len(passes) == 1:
+                    prompt.set_counted(count, max_new)
+                    yield None
+                if len(passes) <= len(thought):
+                    yield thought[len(passes) - 1]
+                else:
+                    yield from b"\n</function>\n</tool_call>"
+                    yield 257
+
+        tpl = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
+        svc = Service(Run(tok, ""), tok, tpl)
+        list(svc.run(base, True, None, 128, {"reasoning_budget_tokens": 1, GRAMMAR_KEY: {"kind": "text"}},
+                     threading.Event(), force=opening))
+        self.assertEqual(len(passes), 4)
+        for i, (prompt, keys) in enumerate(passes[1:], 1):
+            self.assertIsInstance(prompt, PromptReply)
+            self.assertIs(prompt.base, base)
+            self.assertEqual(keys[REPLY_KEY], count)
+            if i < len(thought):
+                self.assertEqual(prompt.suffix, list(thought[:i]))
+                self.assertEqual(keys[GPROMPT_KEY], count)
+            else:
+                self.assertEqual(prompt.suffix, list(thought) + tok.encode("\n</think>\n\n" + opening))
+                self.assertEqual(keys[GPROMPT_KEY], count + len(thought))
+
     def start(self, engine):
         tok = ByteTokenizer()
         self.engine = engine(tok)

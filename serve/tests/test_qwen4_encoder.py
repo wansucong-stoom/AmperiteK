@@ -55,6 +55,20 @@ def reference_ids(tok, segments):
 
 
 class PromptTest(unittest.TestCase):
+    def test_rendering_does_not_change_reused_messages_or_tool_arguments(self):
+        messages = [
+            {"role": "developer", "content": "Use the tool."},
+            {"role": "assistant", "reasoning": "review", "content": [{"type": "text", "text": " next "}],
+             "tool_calls": [{"id": "r1", "function": {"name": "read", "arguments": {"keys": ["a", "b"]}}}]},
+            {"role": "tool", "tool_call_id": "r1", "content": "data"},
+            {"role": "user", "content": "continue"},
+        ]
+        expected = json.loads(json.dumps(messages))
+        tpl = Qwen4Template()
+        tpl.render_spans(messages, preserve_thinking=False)
+        self.assertEqual(messages, expected)
+        self.assertEqual(tpl.render_spans(messages), tpl.render_spans(expected))
+
     def test_every_case_is_the_references_prompt(self):
         svc = service(bpe())
         for case in GOLDEN["render"]:
