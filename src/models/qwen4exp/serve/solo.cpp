@@ -304,6 +304,8 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
         if (hook != nullptr) (*hook)();
         rank_ahead();   // the host waits on the drafts from here
     });
+    // A prompt read can restore the main session while the verifier keeps its slot view.
+    mtp.set_ple_session(solo_bound_ ? solo_bound_ : &ss);
     const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e, solo_conf_, &solo_chain_);
     mtp.set_launch_hook(nullptr);
     mtp.set_rule(nullptr);   // (a batch window's chains keep the threshold)

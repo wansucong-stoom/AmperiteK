@@ -5,6 +5,10 @@ guarantee. Power figures are mean enforced GPU limits, not board consumption.
 The integrated build, earlier test builds and instrumented recorders are distinct.
 See the [A/B record](amperitek-ab.md) for the test inputs, run order, commands,
 resource measurements and limits on interpretation.
+The [long-conversation checks](amperitek-turns.md) cover the subsequent wide
+QSA selection, memory handling and tool-call replay on a separate build.
+The [bound-slot checks](amperitek-slot.md) cover PLE read-ahead, CPU file
+hints and verifier logits from long conversations and file-backed experts.
 
 ## Arithmetic
 
