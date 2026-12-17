@@ -1,107 +1,153 @@
+**English** · [한국어](README.ko.md)
+
 <div align="center">
 
-# Amperite
+# AmperiteK
 
-**High-throughput MoE inference for NVIDIA Ampere (`sm_86`) — forked from [Basalt](https://github.com/jesdga95/basalt).**
+**An [Amperite](https://github.com/Artiik373/amperite) fork for local Qwen4-35B-A3B inference on NVIDIA Ampere GPUs (`sm_86`).**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![CUDA 13](https://img.shields.io/badge/CUDA-13-76b900?style=flat-square&logo=nvidia&logoColor=white)
 ![Ampere sm_86](https://img.shields.io/badge/Arch-Ampere%20sm__86-76b900?style=flat-square)
 ![Platforms](https://img.shields.io/badge/OS-Linux%20%7C%20Windows%20x64-475569?style=flat-square)
 
-[Quick start](#quick-start) · [Models](#models) · [Benchmarks](#benchmarks) · [Overlay & Sync](#overlay--upstream-sync) · [Docs](#documentation)
-
-<br>
-
-<img src="docs/img/frontend.gif" alt="Amperite web UI streaming a reply" width="760">
-
-<br>
-
-<a href="https://github.com/sponsors/artiik373"><img src="assets/donate/github.svg" height="40" alt="Sponsor on GitHub"></a>
-&nbsp;
-<a href="https://www.paypal.com/donate/?hosted_button_id=6JDA4WJHY9Y58"><img src="assets/donate/paypal.svg" height="40" alt="Donate on PayPal"></a>
+[Models](#models) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Development tests](#development-tests) · [Docs](#documentation)
 
 </div>
 
 ---
 
+> [!IMPORTANT]
+> **Engine only.** AmperiteK does not host or distribute LLM weights, merged models or LoRA adapters.
+> Reuse your existing `.basalt` files or follow the [original Amperite model guide](https://github.com/Artiik373/amperite#models) to obtain or convert a model. Each model and adapter has its own license.
+
+AmperiteK focuses on **decode**: generating the next tokens after the prompt has been read. It optimizes work shared by the CPU and GPU and lets you select a base model, a merged model or a compatible LoRA output head by name. It keeps Amperite's `amperite` build preset, `basalt` executable, version 2 config, web console and OpenAI- and Anthropic-compatible APIs.
+
 > [!NOTE]
-> **Active development.** Targets NVIDIA Ampere `sm_86` exclusively (RTX 3060–3090 Ti, RTX A2000–A6000; other cards are refused). See [Ampere precision & validation](docs/precision/ampere.md) for current parity status.
+> Tested on one Windows laptop with an **NVIDIA GeForce RTX 3080 Ti Laptop GPU (16 GiB, `sm_86`)**. Operation, output equivalence, memory use and speedups are not guaranteed on other configurations. See [what was tested](#development-tests).
 
-### Why Amperite?
+## Models
 
-- **Runs massive MoE models on one 24 GB card** — hot experts stay resident in VRAM; cold experts stream from page-locked RAM or a second peer GPU.
-- **Tuned for `sm_86` silicon** — Hopper/Blackwell TMA & cluster kernels ported to `cp.async.cg`, 2-producer-warp INT8/Q8 MMA, MXFP8 prefill, EXL3 & MS trellis weights, and `sm_86` decode overlays.
-- **Drop-in `.basalt` compatible** — reads upstream Basalt packs unchanged and serves **OpenAI** + **Anthropic** APIs with a built-in web UI.
-- **Thin overlay architecture** — Ampere twins live in [`amperite/`](amperite/README.md) so upstream Basalt updates merge cleanly.
+**Already using Amperite?** Keep your model files and `basalt_config.json` where they are. The server resolves relative model paths from the config directory. You can run AmperiteK without copying the weights or converting them again.
 
----
+**New installation?** Start with [Amperite's model list](https://github.com/Artiik373/amperite#models). The links below go to the original project's instructions. Some models require local conversion. Use the resulting `.basalt` file with this engine.
+
+| Model | Build target | Original Amperite instructions |
+| :--- | :--- | :--- |
+| Qwen4-35B-A3B | `qwen4exp` | [Pack and conversion](https://github.com/Artiik373/amperite/blob/main/docs/models/qwen4-35b-a3b.md#pack) |
+| Qwen3.8-Flash-Next | `qwen4exp` | [Pack](https://github.com/Artiik373/amperite/blob/main/docs/models/qwen38-flash-next.md#pack) |
+| Hy4-flash | `hy4flash`, `hy4` | [Pack](https://github.com/Artiik373/amperite/blob/main/docs/models/hy4-flash.md#pack) |
+| Inkling 2 Mini | `inkling2` | [Pack](https://github.com/Artiik373/amperite/blob/main/docs/models/inkling2.md#pack) |
+| ERNIE-5.5-Flash | `ernie55` | [Pack](https://github.com/Artiik373/amperite/blob/main/docs/models/ernie55.md#pack) |
+| GLM-5.3-Flash | `glm5next` | [Pack and conversion](https://github.com/Artiik373/amperite/blob/main/docs/models/glm-5-3-flash.md#pack) |
+| GigaChat4-37B-A4B | `gigachat4` | [Work in progress](https://github.com/Artiik373/amperite/blob/main/docs/models/gigachat4.md) |
+
+AmperiteK development checks focus on Qwen4-35B-A3B. See [model support](docs/models/index.md) for other architectures. The optional LoRA feature requires a compatible Q8_0 output head; see the [adapter requirements](docs/configuration/lora-head.md).
 
 ## Quick start
 
-**Requirements:** RTX 30/A-series (`sm_86`) · CUDA 13 · CMake 3.25+ · Ninja · GCC 13+ (Linux) or VS 2022 (Windows) · Python 3.12+ · AVX2 CPU (AVX-512 used when available).
+| Component | Requirement | Tested configuration |
+| --- | --- | --- |
+| GPU | NVIDIA compute capability **8.6** (`sm_86`) | **GeForce RTX 3080 Ti Laptop GPU, 16 GiB** |
+| CPU | AVX2 | Intel Core i9-12950HX with AVX-VNNI, 32 GiB system RAM |
+| Build environment | Linux with GCC 13+ or Windows x64 with VS 2022 | Windows 11 x64, MSVC 14.44 |
+| Tools | CUDA 13, CMake 3.25+, Ninja, Python 3.12+ | CUDA 13.5, driver 617.42, CMake 4.4.4, Ninja, Python 3.12.10 |
+
+The [GPU check](include/basalt/cuda_target.hpp) accepts only `8.6`. The RTX 3060 and 3090 also have this capability, but were not tested here. The model, context and expert placement determine how much memory you need. Check your device with:
 
 ```sh
-git clone https://github.com/Artiik373/amperite && cd amperite
-cmake --preset amperite                 # sm_86, Release, Ninja -> build/
-cmake --build --preset amperite         # bin/basalt, basalt-bench, basalt-vision
-pip install -r requirements.txt
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-NVFP4-DQ6_K.basalt --local-dir models
+nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv
 ```
 
-Create `basalt_config.json` and launch:
+Run the build commands from a terminal on Linux or an [x64 VS 2022 developer terminal](docs/platforms.md#building-on-windows) on Windows. If you already have a working Amperite Python environment, you can reuse it and skip the dependency installation.
+
+```sh
+git clone https://github.com/wansucong-stoom/AmperiteK.git
+cd AmperiteK
+cmake --preset amperite
+cmake --build --preset amperite
+```
+
+For a new Python environment, run `python -m pip install -r requirements.txt` in the active environment. To build just Qwen4 and Flash-Next, use `cmake --preset amperite -DBASALT_MODELS=qwen4exp` in place of the configure command. See [build options](docs/building.md#building-only-some-models).
+
+### Reuse an Amperite installation
+
+Stop the original server before loading the same model on the same GPU. Replace the example paths with the paths to your existing Python interpreter and config.
+
+**Windows (PowerShell)**
+
+```powershell
+.\bin\basalt.exe serve --python "C:\Amperite\.venv\Scripts\python.exe" --config "C:\Amperite\basalt_config.json"
+```
+
+**Linux**
+
+```sh
+./bin/basalt serve --python "$HOME/amperite/.venv/bin/python" --config "$HOME/amperite/basalt_config.json"
+```
+
+### Start with one model
+
+After following the [upstream model instructions](https://github.com/Artiik373/amperite#models), create `basalt_config.json` in the repository root. Replace `models/your-model.basalt` with the path to your own pack.
 
 ```json
 {
   "version": 2,
-  "models": [{ "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt", "gpu": "0", "kv": "int8" }],
-  "engine": { "expert-cache": "auto", "resident-experts": true },
+  "models": [{ "model": "models/your-model.basalt", "gpu": "0" }],
+  "engine": { "expert-cache": "auto" },
   "server": { "port": 8080 }
 }
 ```
 
-```sh
-bin/basalt serve --config basalt_config.json
-```
+Run `./bin/basalt serve --config basalt_config.json` on Linux or `.\bin\basalt.exe serve --config basalt_config.json` on Windows. Open [the web console](http://127.0.0.1:8080/) or use `http://127.0.0.1:8080/v1` as the OpenAI-compatible base URL. An existing config may specify a different port.
 
-<sub>Windows: run the two `cmake` commands from an x64 VS 2022 prompt (<a href="docs/platforms.md#building-on-windows">guide</a>). Build a subset of models with <code>-DBASALT_MODELS="qwen4exp;inkling2"</code> (<a href="docs/building.md#building-only-some-models">details</a>). Multi-GPU peer experts: <code>"gpu": "0,1", "gpu-mode": "peer"</code> (<a href="docs/configuration/gpus.md">GPUs</a>).</sub>
+### Optional: switch output heads
 
----
+For a compatible Qwen4 base, the [converter](docs/configuration/lora-head.md) verifies the checkpoint against the pack, applies a PEFT `lm_head` update in FP32, then writes a complete Q8_0 output matrix to `.aklora`. The base stays read-only. Set `lora-head` on a model entry or use `lora-directory` with an alias to register several heads.
 
-## Models
-
-| Model | Target | Drafter | Pack | Docs |
-| :--- | :--- | :--- | :--- | :--- |
-| **Qwen4-35B-A3B** | `qwen4exp` | DFlash 2, MTP | Local convert ([pack](docs/models/qwen4-35b-a3b.md#pack)) · NVFP4 / EXL3 / MS | [Guide](docs/models/qwen4-35b-a3b.md) |
-| **Qwen3.8-Flash-Next** | `qwen4exp` | MTP | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [Guide](docs/models/qwen38-flash-next.md) |
-| **Hy4-flash** | `hy4flash`, `hy4` | DFly2 | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) | [Guide](docs/models/hy4-flash.md) |
-| **Inkling 2 Mini** | `inkling2` | DSpark | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [Guide](docs/models/inkling2.md) |
-| **ERNIE-5.5-Flash** | `ernie55` | DSpark | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [Guide](docs/models/ernie55.md) |
-| **GLM-5.3-Flash** | `glm5next` | next-n | From GGUF ([pack](docs/models/glm-5-3-flash.md#pack)) | [Guide](docs/models/glm-5-3-flash.md) |
-| **GigaChat4-37B-A4B** | `gigachat4` | MTP | Converter in tree *(WIP)* | [Status](docs/models/gigachat4.md) |
-
-<sub>ERNIE-5.5-Flash and GLM-5.3-Flash build for `sm_86` but are not yet benchmarked on Ampere. Full matrix: <a href="docs/models/index.md">docs/models</a>.</sub>
+Switching loads a model and rebuilds its draft projections. There is no extra LoRA multiplication per token. This works only for the supported output projection, not arbitrary transformer layers, DoRA or `head_i8` packs. Existing merged models need no adapter.
 
 ---
 
-## Benchmarks
+## How it works
 
-Single **RTX 3090 (24 GB)**, `basalt-bench`, `expert-cache: auto`, remaining experts in page-locked RAM:
+Qwen4-35B-A3B selects eight experts per token in each mixture-of-experts layer. Amperite can keep frequently used experts in VRAM and run others on the CPU. With multi-token prediction (MTP), a drafter proposes tokens and the main model verifies a window at a time. The goal is to shorten that window while preserving which proposals are accepted.
 
-| Model & Pack | Power | Prefill 16k | Conv | Struct | Prose |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Qwen4-35B-A3B** NVFP4, MTP, `int8` KV | 350 W | 4,593 t/s | 206 tok/s | 272 tok/s | 205 tok/s |
-| **Inkling 2 Mini** NVFP4-MX8, DSpark | 350 W | 4,282 t/s | 135 tok/s | 289 tok/s | 115 tok/s |
-| **Qwen3.8-Flash-Next** UD-IQ3_XXS, MTP, `int8` KV | 350 W | 1,178 t/s | 54 tok/s | 148 tok/s | 87 tok/s |
-| **Hy4-flash** AD-IQ2_S-IQ2_XXS, DFly2 | 304 W | 1,377 t/s | 50 tok/s | 81 tok/s | 46 tok/s |
+| Bottleneck | What changed |
+| --- | --- |
+| CPU expert computation | The [AVX-VNNI path](src/kernels/cpu/nvfp4_avx2_rows.inc) processes short NVFP4 dot products in pairs, then restores the original order of FP32 additions. |
+| Routing and transfers | For short windows the [router](src/models/qwen4exp/kernels/dec_moe_kernels.cuh) groups work within a warp. It sends FP32 rows only for tokens with CPU work. A worker queues eligible GPU-to-RAM copies; slot reuse still waits for completion. |
+| CUDA resource pressure | The wide [hyper-connection read](src/models/qwen4exp/kernels/hc_fused.cu) is split into ordered stages using existing scratch space. This reduces register pressure. In contrast, combining normalization, rotary position encoding and cache writes avoids extra launches on eligible FP16 attention paths. |
+| Repeated work | [GDN](src/kernels/cuda/gdn_window.cu) shares convolution work across column groups and overlaps independent dot products. A single active MTP slot can reuse one set of verifier graphs. Greedy selection searches vocabulary partitions in parallel and resolves ties by lowest token ID. |
 
-<sub>Note: Numbers in Basalt's model/precision pages outside <code>ampere.md</code> and <code>qwen4-35b-a3b.md</code> are upstream Blackwell runs.</sub>
+Arithmetic order matters. A trial that reordered two squares passed all 48 random hashes but changed most logits in a verification row. The integrated version preserves rounding explicitly and adds a sensitive regression case. See [kernel checks and timings](docs/precision/amperitek-decode.md).
+
+## Development tests
+
+**2026-12-17, [RTX 3080 Ti Laptop GPU (16 GiB)](#quick-start):** Both engines used the same Qwen4-35B-A3B multilingual v3.2 merge, NVFP4 experts, Q8_0 PLE, FP16 KV, MTP 8, 5,300 GPU expert slots and 11,263 MiB pinned host memory. The fixed placement is for comparison; use automatic placement for normal serving.
+
+These are **development observations**. No suite passed all environmental and memory controls. Rates are total tokens divided by engine decode time, excluding loading, warm-up and prefill. Limits are mean enforced GPU power limits, not power draw.
+
+| Workload | Amperite → AmperiteK (tok/s) | Change | Limit (W) |
+| --- | ---: | ---: | ---: |
+| Python, TypeScript, C++, English technical writing, SQL | 138.023 → 172.279 | +24.82% | 157.99 → 154.97 |
+| Six short prompts including two in Korean | 117.271 → 145.040 | +23.68% | 158.35 → 157.57 |
+| Native conversation, structured output, prose | 195.434 → 245.418 | +25.58% | 162.71 → 163.01 |
+| Korean fiction and Python, 8,192 tokens each | 133.734 → 168.347 | +25.88% | 164.06 → 163.88 |
+
+- **Output:** Each engine generated 74,462 timed tokens in 25,302 windows. All 55,296 directly captured evaluation IDs matched. A separate replay of the native fixtures matched 9,583 IDs. Matching these inputs does not establish general quality equivalence; paired BF16 PPL/KLD measurements are unavailable.
+- **Precision:** The integrated build passed 23 targeted checks. A separate comparison with an intermediate build, rather than stock Amperite, matched 23,093,760 FP32 verifier logits bitwise (154.03 → 160.03 W).
+- **Compatibility:** The base, multilingual merge, base with a compiled multilingual head and Uncensored merge passed load, list, status, short chat and unload checks. The merged and compiled multilingual heads matched on 3,072 IDs and 1,276 windows per arm (153.35 → 155.46 W).
+- **Limits:** All 54 paired cases showed lower sampled RAM working sets and device VRAM, but private commit sometimes rose. Only two pairs met the GPU clock, memory clock, power limit and temperature thresholds together. Even within a suite, results varied: native prose alone improved 19.49% (163.55 → 164.06 W).
+- **Smaller systems:** A separate development build with restricted expert placement reached 26.142 → 27.522 tok/s (+5.28%, 145.54 → 145.42 W) on the same laptop. Mean private working set rose 11.09 MiB. This did not reproduce the OS file cache or physical limits of a machine with 8 GiB VRAM and 16 GiB RAM. Linux, other GPUs, other model families and multi-GPU setups were outside this comparison.
+
+[Test inputs, commands, run-by-run timings and controls](docs/precision/amperitek-ab.md) · [Original Amperite benchmarks](https://github.com/Artiik373/amperite#benchmarks)
 
 ---
 
 ## Overlay & Upstream Sync
 
-Amperite keeps upstream Basalt files untouched wherever possible. All `sm_86` kernel twins, extra formats (**EXL3**, **MS trellis**, **LoopCD**, **Hy4 GGUF engine**), and tests live under [`amperite/`](amperite/README.md).
+AmperiteK uses [Amperite's overlay](amperite/README.md) for `sm_86` and also changes shared code under `src/` and `include/`. The tools below track Basalt changes in the original overlay; review AmperiteK's changes separately when merging.
 
 <details>
 <summary><strong>How the <code>amperite/</code> overlay works</strong></summary>
@@ -143,5 +189,7 @@ python3 amperite/drift.py --bump    # record the reconciled upstream commit
 ---
 
 ## Credits & License
+
+AmperiteK is derived from [Amperite](https://github.com/Artiik373/amperite) and retains its MIT license and third-party notices. [Support the upstream Amperite project](https://github.com/sponsors/artiik373) · [Upstream PayPal](https://www.paypal.com/donate/?hosted_button_id=6JDA4WJHY9Y58).
 
 Built on [Basalt](https://github.com/jesdga95/basalt) (MIT, forked via [Adamant](https://github.com/nixcat-dev/adamant) and [Strata](https://github.com/Niko1221/Strata)), with kernels and methods adapted from [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp), [Infernix](https://github.com/Wallawalla47/Infernix), [NInfer](https://github.com/Neroued/ninfer), [QTIP](https://arxiv.org/abs/2406.11235) / [exllamav3](https://github.com/turboderp-org/exllamav3), [MS (Mad Shift)](https://doi.org/10.5281/zenodo.24145285), and [LoopCD](https://arxiv.org/abs/2610.02185). See [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES) and [LICENSE](LICENSE) (MIT).
