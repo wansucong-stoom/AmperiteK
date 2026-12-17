@@ -3,6 +3,8 @@
 These are development checks on one RTX 3080 Ti Laptop GPU, not a performance
 guarantee. Power figures are mean enforced GPU limits, not board consumption.
 The integrated build, earlier test builds and instrumented recorders are distinct.
+See the [A/B record](amperitek-ab.md) for the test inputs, run order, commands,
+resource measurements and limits on interpretation.
 
 ## Arithmetic
 

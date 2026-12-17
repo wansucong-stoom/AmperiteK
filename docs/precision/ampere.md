@@ -199,7 +199,7 @@ short quality fixture as coverage of every prompt path.
 The gate is not complete. Kernel parity and memory, race, initialization and
 synchronization checks passed on sm_89 in upstream Adamant; end-to-end quality results and performance
 claims have not been established. The development measurements taken so far, with
-their power limit and configuration, are in the [README](../../README.md#measured-on-ampere).
+their power limit and configuration, are in [Amperite's benchmarks](https://github.com/Artiik373/amperite#benchmarks).
 
 ## Inkling 2 Mini
 

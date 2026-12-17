@@ -3,8 +3,10 @@
 **Amperite:** the port's paths on Ampere (sm_86) and their validation state are in
 [Ampere execution and validation](ampere.md).
 
-Amperite's own measurements are in the [README](../../README.md#measured-on-ampere). The pages below describe upstream
-Basalt on Blackwell; their setup and numbers are not Amperite results.
+**AmperiteK:** see [Qwen4 decode checks](amperitek-decode.md) and the
+[development A/B record](amperitek-ab.md) for this fork. See
+[Amperite's benchmarks](https://github.com/Artiik373/amperite#benchmarks) for the original project.
+Measurements from upstream Basalt on Blackwell are not Ampere results.
 
 Each model has one page for what it computes in and what each rounding costs. The method is shared: the
 [quality suite](quality-suite.md).
