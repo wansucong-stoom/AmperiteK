@@ -12,7 +12,7 @@
 ![Ampere sm_86](https://img.shields.io/badge/Arch-Ampere%20sm__86-76b900?style=flat-square)
 ![Platforms](https://img.shields.io/badge/OS-Linux%20%7C%20Windows%20x64-475569?style=flat-square)
 
-[Amperite vs AmperiteK](#amperite-vs-amperitek) · [Version history](CHANGELOG.md) · [Latest commits](https://github.com/wansucong-stoom/AmperiteK/commits/main/) · [Models](#models) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Development tests](#development-tests) · [Docs](#documentation)
+[Quick start](#quick-start) · [Qwen4 experiments](#qwen4-experiments) · [Models](#models) · [Amperite vs AmperiteK](#amperite-vs-amperitek) · [Development tests](#development-tests) · [Version history](CHANGELOG.md) · [Docs](#documentation)
 
 </div>
 
@@ -26,6 +26,8 @@ AmperiteK focuses on **decode**: generating the next tokens after the prompt has
 
 > [!NOTE]
 > Tested on one Windows laptop with an **NVIDIA GeForce RTX 3080 Ti Laptop GPU (16 GiB, `sm_86`)**. Operation, output equivalence, memory use and speedups are not guaranteed on other configurations. See [what was tested](#development-tests).
+
+**Already using AmperiteK?** The [Qwen4 experiments](#qwen4-experiments) let you try faster expert restoration after long prompts and shorter MTP chains during code edits. Both are off by default. [Latest commits](https://github.com/wansucong-stoom/AmperiteK/commits/main/)
 
 ## Amperite vs AmperiteK
 
@@ -116,17 +118,26 @@ After following the [upstream model instructions](https://github.com/Artiik373/a
 
 Run `./bin/basalt serve --config basalt_config.json` on Linux or `.\bin\basalt.exe serve --config basalt_config.json` on Windows. Open [the web console](http://127.0.0.1:8080/) or use `http://127.0.0.1:8080/v1` as the OpenAI-compatible base URL. An existing config may specify a different port.
 
-### Optional: MTP for code edits
+### Qwen4 experiments
 
-**Off by default.** When an edit copies a long stretch of the input, Qwen4 can skip later draft steps if the first prediction matches the source. The main model still verifies the proposed tokens. This requires single-slot serving, MTP 8 and greedy decoding (for example, `temperature: 0`).
+**Both are off by default.** Existing configs need no changes. Choose the option that matches the work you want to speed up:
 
-To try it, merge these settings into the existing `engine` object in `basalt_config.json` and restart the server:
+| Workload | `engine.exp` | When it applies |
+| --- | --- | --- |
+| Long prompts or queued conversations | `idle_flow=1` | One GPU, one serving slot. After prefill, the engine can reuse its pinned buffers and readers to restore file-backed experts. With little RAM headroom or a fast direct transfer it keeps copying directly. |
+| Edits that reproduce large parts of a file | `mtp_copy=1` | One slot, MTP 8, greedy decoding. A matching first draft can shorten the draft chain. The main model still verifies the proposed tokens. |
+
+To try both, merge these fields into the existing `engine` object in `basalt_config.json`. Keep other settings and put all experiment names in **one** comma-separated `exp` string.
 
 ```json
-{ "max-running": 1, "drafter": "mtp", "spec": 8, "exp": "mtp_copy=1" }
+{ "max-running": 1, "drafter": "mtp", "spec": 8, "exp": "mtp_copy=1,idle_flow=1" }
 ```
 
-Check for `exp=mtp_copy=1` in the startup log. To disable it, change the value to `mtp_copy=0` and restart. If the edit ends before the source does, a later sampled reply can differ even at the same seed. [Results and limitations](#mtp-copy-experiment)
+Restart the server and check the `exp=` entry in the startup log. It confirms the requested options; each request still has to qualify. To keep only MTP copy, set `"exp": "mtp_copy=1"`. To restore the defaults, remove both names and restart.
+
+**Trade-offs:** `idle_flow` targets the delay before the first token. RAM and VRAM use can rise. With `mtp_copy`, ending an edit before the end of the source can change a later sampled answer even at the same seed. [Expert restore measurements](docs/precision/amperitek-refill.md) · [MTP copy results](#mtp-copy-experiment)
+
+**What changed in practice?** In a four-conversation replay on the RTX 3080 Ti Laptop GPU, switching on `idle_flow` in the [same build](docs/precision/amperitek-refill.md#integrated-build) cut elapsed time from **32.89 to 31.08 s** (−5.52%, 155.10 / 155.44 W). Decode alone changed from 224.69 to 225.78 tok/s (+0.48%, 156.26 / 156.76 W). Mean private working set rose 10.16 MiB and device VRAM rose 1.75 MiB. Clocks and thermal limits varied.
 
 ### Optional: switch output heads
 

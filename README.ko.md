@@ -12,7 +12,7 @@
 ![Ampere sm_86](https://img.shields.io/badge/Arch-Ampere%20sm__86-76b900?style=flat-square)
 ![Platforms](https://img.shields.io/badge/OS-Linux%20%7C%20Windows%20x64-475569?style=flat-square)
 
-[원본과 K 비교](#원본-amperite와-amperitek-비교) · [버전 기록](CHANGELOG.md) · [최근 커밋](https://github.com/wansucong-stoom/AmperiteK/commits/main/) · [모델 준비](#모델-준비) · [설치와 실행](#설치와-실행) · [최적화 원리](#최적화-원리) · [개발 시험 결과](#개발-시험-결과) · [기술 문서](#기술-문서)
+[설치와 실행](#설치와-실행) · [Qwen4 실험 기능](#qwen4-실험-기능) · [모델 준비](#모델-준비) · [원본과 K 비교](#원본-amperite와-amperitek-비교) · [개발 시험 결과](#개발-시험-결과) · [버전 기록](CHANGELOG.md) · [기술 문서](#기술-문서)
 
 </div>
 
@@ -24,6 +24,8 @@ AmperiteK는 입력을 읽은 뒤 **새 토큰을 생성하는 단계**(decode)�
 
 > [!NOTE]
 > 개발 시험은 **NVIDIA GeForce RTX 3080 Ti Laptop GPU**(16 GiB, `sm_86`)를 탑재한 Windows 노트북 한 대에서 진행했습니다. 다른 환경에서 정상 작동이나 동일한 출력, 메모리 사용량, 속도 향상을 보장하지 않습니다. [시험 조건과 한계](#개발-시험-결과)를 함께 확인해 주세요.
+
+**이미 AmperiteK를 사용 중이라면** [Qwen4 실험 기능](#qwen4-실험-기능)에서 긴 입력 뒤의 전문가 가중치 복구와 코드 편집용 MTP 복사를 각각 켤 수 있습니다. 두 기능 모두 기본값은 꺼짐입니다. [최근 커밋](https://github.com/wansucong-stoom/AmperiteK/commits/main/)
 
 ## 원본 Amperite와 AmperiteK 비교
 
@@ -114,17 +116,26 @@ Qwen4와 Flash-Next만 빌드하려면 세 번째 줄을 `cmake --preset amperit
 
 Windows에서는 `.\bin\basalt.exe serve --config basalt_config.json`, Linux에서는 `./bin/basalt serve --config basalt_config.json`을 실행합니다. [웹 콘솔](http://127.0.0.1:8080/)을 열거나 OpenAI 호환 클라이언트에 `http://127.0.0.1:8080/v1`을 입력하세요. 기존 설정에 다른 포트가 지정돼 있다면 해당 포트를 사용하세요.
 
-### 선택 기능: 코드 편집용 MTP
+### Qwen4 실험 기능
 
-**기본값은 꺼짐입니다.** Qwen4가 입력 코드의 긴 구간을 그대로 옮길 때 첫 예측이 원문과 일치하면 뒤이은 초안 계산을 줄입니다. 본 모델은 제안된 토큰을 계속 검증합니다. 서버 슬롯 1개, MTP 8, 그리디 생성(예: `temperature: 0`)에서 작동합니다.
+**두 기능 모두 기본값은 꺼짐입니다.** 기존 설정은 그대로 사용할 수 있습니다. 자주 하는 작업에 맞춰 하나씩 켜서 비교해 보세요.
 
-`basalt_config.json`의 기존 `engine` 항목에 아래 설정을 추가하거나 해당 값을 변경한 뒤 서버를 다시 시작하세요.
+| 주로 하는 작업 | `engine.exp` 값 | 작동 조건과 효과 |
+| --- | --- | --- |
+| 긴 입력 처리, 여러 대화의 연속 요청 | `idle_flow=1` | GPU 1개·서버 슬롯 1개에서 입력 처리가 끝나면 기존 고정 RAM 버퍼와 읽기 스레드로 전문가 가중치를 GPU에 복구합니다. RAM 여유가 적거나 직접 복사가 충분히 빠르면 기존 방식으로 복사합니다. |
+| 원문을 길게 유지하는 코드 편집 | `mtp_copy=1` | 슬롯 1개·MTP 8·그리디 생성에서 첫 예측이 원문과 일치하면 뒤이은 초안 계산을 줄입니다. 본 모델은 제안된 토큰을 계속 검증합니다. |
+
+둘 다 쓰려면 `basalt_config.json`의 기존 `engine` 항목에서 아래 값만 추가하거나 변경하세요. 다른 설정은 유지하고 **`exp` 하나에 쉼표로 구분해** 적습니다.
 
 ```json
-{ "max-running": 1, "drafter": "mtp", "spec": 8, "exp": "mtp_copy=1" }
+{ "max-running": 1, "drafter": "mtp", "spec": 8, "exp": "mtp_copy=1,idle_flow=1" }
 ```
 
-시작 로그에 `exp=mtp_copy=1`이 표시되면 설정이 적용된 것입니다. 끄려면 값을 `mtp_copy=0`으로 바꾸고 서버를 다시 시작하세요. 원문을 끝까지 옮기기 전에 편집 응답이 끝나면 같은 시드에서도 이후 샘플링한 답변이 달라질 수 있습니다. [시험 결과와 한계](#mtp-코드-편집-시험)
+서버를 다시 시작하고 시작 로그의 `exp=`에서 옵션이 전달됐는지 확인하세요. 실제 작동 여부는 요청마다 달라집니다. MTP 복사만 유지하려면 `"exp": "mtp_copy=1"`로 바꾸세요. 두 기능을 모두 끄려면 해당 이름을 지우고 서버를 다시 시작하세요.
+
+**주의:** `idle_flow`는 첫 토큰까지의 대기를 줄이는 기능이며, RAM·VRAM 사용량이 늘 수 있습니다. `mtp_copy`로 원문을 끝까지 옮기기 전에 편집 응답이 끝나면 같은 시드에서도 이후 샘플링한 답변이 달라질 수 있습니다. [전문가 복구 시험](docs/precision/amperitek-refill.md) · [MTP 코드 편집 시험](#mtp-코드-편집-시험)
+
+**얼마나 빨라졌나요?** RTX 3080 Ti Laptop GPU에서 [같은 빌드로 네 대화를 재생](docs/precision/amperitek-refill.md#integrated-build)하며 `idle_flow`만 켰습니다. 전체 시간은 **32.89초 → 31.08초**(−5.52%, 155.10 / 155.44 W), 순수 생성은 224.69 → 225.78토큰/초(+0.48%, 156.26 / 156.76 W)였습니다. 전용 작업 집합은 평균 10.16 MiB, 장치 VRAM은 평균 1.75 MiB 늘었고 클럭과 열 제한도 달랐습니다.
 
 ### 선택 기능: LoRA 출력 헤드 교체
 
