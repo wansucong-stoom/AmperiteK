@@ -210,7 +210,8 @@ bool mtp_draft_cond(const unsigned long long* h, int n, const float* probs, cons
 struct MtpStageSeg { int32_t* dst; const int32_t* src; int n; };
 void mtp_stage(const MtpStageSeg* segs, int n_segs, float* f_dst, const float* f_src, int64_t n_f, void* stream);
 /// The draft chain's step end in one launch: tok_dst[0] = ids[row], out[j] = ids[row] and out_p[j] = probs[row] for
-/// row = *row_dev (the residual is not carried), then, with n > 0, mtp_draft_cond's handles for the same row.  False
+/// row = *row_dev (the residual is not carried), then, with n > 0, mtp_draft_cond's handles for the same row.
+/// For conditional step zero, row_dev[1] is the lookup token or -1; a match stops the chain after publishing. False
 /// (nothing launched) when n > 0 and the build has no conditional graph nodes.
 bool mtp_step_end(const int32_t* ids, const int32_t* row_dev, int32_t* tok_dst, int32_t* out, int j, const float* probs,
                   float* out_p, const unsigned long long* h, int n, const int32_t* th_bits,

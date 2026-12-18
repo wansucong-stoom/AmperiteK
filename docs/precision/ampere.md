@@ -249,6 +249,8 @@ Expert ranking compares a sortable key for finite usage, profile rank and flat e
 promotion thresholds and gains still use the original floats.
 See [the Qwen4 decode checks](amperitek-decode.md) for the fixed expert tiers, HC
 normalization rounding regression, NVFP4 CPU and GPU dots, output IDs and FP32 logits.
+The [MTP copy experiment](amperitek-copy.md) covers single-slot edits and a
+known follow-up sampling difference when the reply ends before its source.
 
 ## Overlay optimizations (`amperite/sm86/`)
 

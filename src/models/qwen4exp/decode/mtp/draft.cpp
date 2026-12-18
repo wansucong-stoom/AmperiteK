@@ -2,6 +2,7 @@
 #include "common.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/spec/copy_hint.hpp"
 
 namespace basalt::core {
 
@@ -72,7 +73,10 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
     h_row_[0] = a;
     h_row_[1] = 0;
-    // slot 2 is reserved: the row layout is fixed by the graphs that copy it
+    // Only the conditional graph stages the hint beside the winning row.
+    const int32_t expected = cond && !async_ && rule_.on <= 0.5f && T == basalt::spec::kCopyWindow && a == T - 1
+                                 ? basalt::spec::CopyHintScope::token() : -1;
+    h_row_[2] = expected;
     const float cum_th = cum_th_ >= 0.0f ? cum_th_ : draft_cum_base();
     std::memcpy(&h_row_[3], &cum_th, sizeof(float));   // the window's threshold, read by the conditional graph
     std::memcpy(&h_row_[4], &rule_, sizeof(DraftRule));   // and the rule that replaces it when on
@@ -133,7 +137,8 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
                 return rule_.on > 0.5f ? draft_rule_keep(q, j, rule_) : draft_keep(DraftCumTable::Mtp, q, j, host_th);
             };
             chain_steps_ = max_steps;
-            for (int j = 1; j < max_steps && keep(pr, j - 1); ++j) {
+            const bool copied = expected >= 0 && expected == drafts[0];
+            for (int j = 1; !copied && j < max_steps && keep(pr, j - 1); ++j) {
                 if (!cond) {   // the conditional graph runs step j on the device by the same comparison
                     if (cudaGraphLaunch(step_exec_[tier_][j], cs_) != cudaSuccess) {
                         cs_busy_ = true;

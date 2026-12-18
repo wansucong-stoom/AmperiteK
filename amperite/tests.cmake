@@ -20,6 +20,12 @@ if(TARGET model_qwen4exp_prefill)
 endif()
 
 if(TARGET model_qwen4exp_kernels)
+  add_executable(mtp_copy_parity ${_amp_tests}/kernels/mtp_copy_parity.cpp)
+  target_include_directories(mtp_copy_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mtp_copy_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mtp_copy_parity COMMAND mtp_copy_parity)
+  set_tests_properties(mtp_copy_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
   # a synthetic F8_E4M3 PLE table through PleTable against a CPU decode of its codes and one scale
   add_executable(ple_f8_parity ${_amp_tests}/kernels/ple_f8_parity.cpp)
   target_include_directories(ple_f8_parity PRIVATE ${_gpu_include_directories})

@@ -982,7 +982,8 @@ __global__ void mtp_step_end_kernel(const int32_t* __restrict__ ids, const int32
     ((volatile int32_t*) out)[j] = tok;
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
     if (n <= 0) return;
-    const bool keep = mtp_chain_keep(hist, p, j, th_bits);
+    const bool copied = j == 0 && row_dev[1] >= 0 && row_dev[1] == tok;
+    const bool keep = !copied && mtp_chain_keep(hist, p, j, th_bits);
     cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[0], keep ? 1u : 0u);
     for (int k = 1; k < n; ++k) cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[k], 0u);
 #endif

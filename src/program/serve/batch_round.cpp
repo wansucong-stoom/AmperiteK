@@ -11,6 +11,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
+#include "basalt/spec/copy_hint.hpp"
 
 #include <cstdlib>
 #include <iterator>
@@ -1250,7 +1251,28 @@ bool Runtime::batch_round() {
         for (const size_t i : group) slot_window_emit(act[i], wins[i]);
         if (!ds.empty()) {
             const Clock::time_point draft0 = Clock::now();
-            const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
+            static const bool copy_on = basalt::core::exp_flag("mtp_copy") == 1.0;
+            const auto draft = [&] {
+                return ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
+            };
+            const auto draft_with_lookup = [&] {
+                constexpr int width = basalt::spec::kCopyWindow;
+                const auto& w = wins[group.front()];
+                auto& sl = bs.front();
+                const auto& sp = slot_sampling.front();
+                if (!w.solo || !w.from_sfx || w.from_grammar || w.T != width || w.kept != width || w.a != width - 1 ||
+                    !sl.sfx || sl.lp_top >= 0 || sl.script_guard.on || (sl.guard && sl.guard->on()) ||
+                    (!sp.greedy && sp.temperature > 0.0f) || slot_context(0) - sl.p < width + 2 ||
+                    sl.max_new - sl.produced <= width || ds[0]->timed_windows() || ds[0]->max_window() != width ||
+                    ds[0]->own_window(sl.dprob, 0) <= 0)
+                    return draft();
+                int32_t span[basalt::spec::kCopyLookahead];
+                const int count = sl.sfx->propose(basalt::spec::kCopyLookahead, span);
+                const basalt::spec::CopyHintScope hint(
+                    basalt::spec::copy_hint(*bpolicy, w.match, span, count, sl.sfx->last_match(), o.eos_ids));
+                return draft();
+            };
+            const auto r = copy_on && bs.size() == 1 && lone_round && group.size() == 1 ? draft_with_lookup() : draft();
             const double draft_ms = ms_since(draft0);
             gap_work_ms += draft_ms;
             round_draft_ms += draft_ms;

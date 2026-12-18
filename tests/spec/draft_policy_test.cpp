@@ -17,6 +17,7 @@
 // A drafter with stated chances against a lookup proposal (choose_window):
 //  12. no proposal keeps the drafter's window; a long, reliable copy takes a wider window than confident drafts would;
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
+#include "basalt/spec/copy_hint.hpp"
 #include "basalt/spec/draft_policy.hpp"
 
 #include <cstdio>
@@ -55,6 +56,29 @@ int run(DraftPolicy& p, float stated, float q, int rounds, double (*c)(int)) {
 
 int run_draft_policy_test() {
     std::printf("draft_policy_test\n");
+    {
+        using basalt::spec::copy_hint;
+        using basalt::spec::CopyHintScope;
+        DraftPolicy p(8, 0.03, false, 0.0);
+        int32_t span[16] = {42};
+        const std::vector<int64_t> eos = {100, 101};
+        const double before = p.lookup_rate(24);
+        check(copy_hint(p, 24, span, 16, 24, eos) == 42, "copy: full continuation after a reliable match");
+        check(p.lookup_rate(24) == before, "copy: preview does not train the real policy");
+        check(copy_hint(p, 24, span, 15, 24, eos) == -1, "copy: short continuation is not enough");
+        check(copy_hint(p, 24, span, 16, 23, eos) == -1, "copy: short match is not enough");
+        span[15] = 101;
+        check(copy_hint(p, 24, span, 16, 24, eos) == -1, "copy: second EOS in the last lookahead position");
+        span[15] = 0;
+        for (int i = 0; i < 40; ++i) p.observe(false, 8, 7, 0, 0.0);
+        check(copy_hint(p, 24, span, 16, 24, eos) == -1, "copy: a winning full neural window vetoes the hint");
+        {
+            CopyHintScope outer(0);
+            { CopyHintScope no_hint(-1); }
+            check(CopyHintScope::token() == 0, "copy: nested call restores token zero");
+        }
+        check(CopyHintScope::token() == -1, "copy: hint does not leak to the next request");
+    }
     {
         DraftPolicy p(6);
         for (int i = 0; i < 50; ++i) p.observe(false, 4, 2, 0, cost(4));   // MTP windows of 4: 3 tokens each
