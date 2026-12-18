@@ -12,7 +12,7 @@
 ![Ampere sm_86](https://img.shields.io/badge/Arch-Ampere%20sm__86-76b900?style=flat-square)
 ![Platforms](https://img.shields.io/badge/OS-Linux%20%7C%20Windows%20x64-475569?style=flat-square)
 
-[Version history](CHANGELOG.md) · [Latest commits](https://github.com/wansucong-stoom/AmperiteK/commits/main/) · [Models](#models) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Development tests](#development-tests) · [Docs](#documentation)
+[Amperite vs AmperiteK](#amperite-vs-amperitek) · [Version history](CHANGELOG.md) · [Latest commits](https://github.com/wansucong-stoom/AmperiteK/commits/main/) · [Models](#models) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Development tests](#development-tests) · [Docs](#documentation)
 
 </div>
 
@@ -26,6 +26,20 @@ AmperiteK focuses on **decode**: generating the next tokens after the prompt has
 
 > [!NOTE]
 > Tested on one Windows laptop with an **NVIDIA GeForce RTX 3080 Ti Laptop GPU (16 GiB, `sm_86`)**. Operation, output equivalence, memory use and speedups are not guaranteed on other configurations. See [what was tested](#development-tests).
+
+## Amperite vs AmperiteK
+
+**The same 4,507 tokens took 42.08 s to decode on Amperite and 31.07 s on the fastest K build in this comparison.** On 2026-12-17, OpenCode ran Korean writing, Python generation and a C++ file review with Qwen4-35B-A3B on the RTX 3080 Ti Laptop GPU.
+
+| Engine | Decode (tok/s) | vs original | Decode time per run | Mean GPU limit |
+| --- | ---: | ---: | ---: | ---: |
+| Amperite, based on `b598e89e6` | 107.10 | — | 42.08 s | 158.23 W |
+| AmperiteK, revision `32abbd7e4` | 138.94 | +29.73% | 32.44 s | 158.43 W |
+| AmperiteK, binary SHA-256 `fd46d60d…` | **145.04** | **+35.42%** | **31.07 s** | 160.11 W |
+
+Each row pools two runs. The outputs and tool arguments matched. Clocks, thermal limits and memory use varied. The [latest engine snapshot](CHANGELOG.md) has not been tested head-to-head against the original in this workload.
+
+[Compare individual tasks](#opencode-cli-long-prompts-and-a-real-file-read) · [RAM and VRAM](docs/precision/amperitek-opencode.md#original-vs-amperitek) · [Other workloads](#development-tests)
 
 ## Models
 
@@ -160,10 +174,19 @@ These are **development observations**. No suite passed all environmental and me
 
 OpenCode 2.5.1 generated Korean text and Python, continued after an output limit, called `read` and reviewed the file. Long inputs ranged from **103,400 to 106,249 tokens**. With matching expert placement, all ten timed runs produced the same **4,507 token IDs**, 1,496 verification windows and tool arguments per run.
 
-| Comparison | Decode (tok/s) | Change | Limit (W) | CLI time (s) |
+The [three-build comparison](#amperite-vs-amperitek) breaks down as follows. Each engine cell shows **decode tok/s · mean GPU limit in W**. The last column compares `fd46d60d…` with the original.
+
+| Request | Amperite | K `32abbd7e4` | K `fd46d60d…` | vs original |
 | --- | ---: | ---: | ---: | ---: |
-| Original Amperite → `fd46d60d` | 107.101 → 145.039 | +35.42% | 158.23 → 160.11 | 79.82 → 67.20 |
-| AmperiteK `32abbd7e4` → `fd46d60d`, independent recheck | 139.327 → 145.722 | +4.59% | 158.86 → 159.95 | 71.26 → 68.69 |
+| Korean guide | 93.17 · 155.19 | 115.10 · 153.74 | 117.78 · 157.24 | +26.41% |
+| Python, first response | 114.83 · 157.84 | 150.81 · 158.90 | 156.95 · 160.75 | +36.68% |
+| Automatic continuation | 105.95 · 158.31 | 139.67 · 158.41 | 146.42 · 159.13 | +38.20% |
+| Generate `read` arguments | 97.06 · 162.36 | 130.71 · 163.64 | 137.07 · 163.93 | +41.22% |
+| Review the returned file | 106.98 · 159.52 | 138.14 · 159.73 | 145.51 · 161.17 | +36.02% |
+
+The 107-token `read` row measures generation of the call, not disk speed. Including prompt processing, tool execution and CLI overhead, the full workflow took **79.82 → 67.20 s** (−15.82%, 158.23 → 160.11 W). The review cited the marker in the file. The Python continuation repeated part of a test; generated code was not graded for correctness.
+
+An independent recheck compared **only the two K builds**: `32abbd7e4` → `fd46d60d…` reached 139.327 → 145.722 tok/s (+4.59%, 158.86 → 159.95 W). CLI time fell from 71.26 to 68.69 s.
 
 In the recheck the mean gap from reasoning to the first answer token on long prompts fell from **184.78 to 70.63 ms** (−61.78%). During decode, the engine and server's combined private working set averaged 204 MiB less, while device-wide VRAM averaged 71 MiB more. Separate diagnostics matched engine GPU allocations in all 1,496 windows. Clock and thermal differences also remained. **Neither series establishes a 20% gain at unchanged memory use.**
 

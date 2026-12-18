@@ -95,6 +95,31 @@ recheck B gained 4.59% over K (+5.70%, +3.47%). At the recheck limits the
 gap fell 61.78% but CLI time fell only 3.60%. The first Python request took
 29.32 / 29.28 s to its first engine ID (158.89 / 160.16 W during decode).
 
+## Original vs AmperiteK
+
+The [README comparison](../../README.md#amperite-vs-amperitek) uses only the
+initial A → K → B → B → K → A series. At mean enforced GPU limits of
+158.23 / 158.43 / 160.11 W, the mean decode times for 4,507 IDs were
+42.0816 / 32.4390 / 31.0744 s. B's **35.42% higher throughput** than A
+corresponds to **26.16% less decode time**. All three used 1,496 windows
+per run. The main difference was time per window, not tokens per window.
+
+| Initial series, MiB (mean / sampled peak) | Amperite A | K `32abbd7e4` | K binary `fd46d60d…` (B) |
+| --- | ---: | ---: | ---: |
+| Combined RSS | 16,777.11 / 17,703.64 | 17,227.14 / 17,648.21 | 16,639.16 / 17,612.87 |
+| Combined private working set | 3,685.89 / 4,349.56 | 3,305.69 / 4,107.16 | 2,724.57 / 2,820.35 |
+| Device VRAM | 14,349.49 / 14,737.55 | 14,251.48 / 14,656.89 | 14,240.60 / 14,648.83 |
+
+Pooling hides a reversal. In the first A/B pair, B's mean combined RSS was
+326.31 MiB higher (155.99 → 160.15 W). In the reverse pair it was 632.44 MiB
+lower (160.61 → 160.08 W). B's pooled SM and memory clocks were 2.65% and
+4.41% below A's. Thermal events appeared in 186/1,466 A and 79/1,069 B
+samples. The measurements do not establish equal-resource performance.
+
+The separate K/B recheck below had no original Amperite run. Neither
+series includes the later [MTP copy experiment](amperitek-copy.md).
+Its edit-only gains cannot be added to the original comparison.
+
 ## Memory and controls
 
 Windows process and device samples were taken about every 50 ms. Combined
