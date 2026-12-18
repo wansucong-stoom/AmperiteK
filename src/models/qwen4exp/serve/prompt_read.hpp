@@ -25,6 +25,8 @@ public:
 
 private:
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);
+    bool refill_staged(PfPart& p, std::string& e);
+    bool refill_guarded(PfPart& p, std::string& e);
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);
     void free_own(PfPart& p);

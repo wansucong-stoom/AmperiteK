@@ -1,15 +1,25 @@
 // src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/memory.hpp"
+#include "../prefill/staging.hpp"
 #include "prompt_read.hpp"
+#include "refill_policy.hpp"
 #include "slot_read.hpp"
 
+#include <chrono>
 #include <system_error>
 
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
+int64_t refill_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // The ring depth of a read laid out for an idle card: deeper than any chunk needs, so the layout takes its own.
 constexpr int kFullRing = 1 << 20;
 }  // namespace
@@ -75,10 +85,136 @@ bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
         const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
         const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
-            return false;
+        if (!b) { e = "missing refill source"; return false; }
+        if (!p.cache->fill_slot_queued(slot, b, e, nb)) return false;
         if (assign) rt_.host_res[(size_t) i] = slot;
     }
+    return true;
+}
+
+// Only the serving thread owns the drained prefill pool here. Preserve loan order
+// even when resident and file-backed experts alternate within a batch.
+bool PromptRead::refill_staged(PfPart& p, std::string& e) {
+    using basalt::prefill::Stager;
+    using Policy = RefillPolicy;
+    auto direct = [&] { return refill_issue(p, e, false); };
+    if (!p.sp || p.lent.size() <= Policy::sample || p.lent.size() >= 65536) return direct();
+    auto* st = p.sp->idle_stager();
+    if (!st || st->kRing <= 0 || st->pinned.size() != size_t(st->kRing) ||
+        std::find(st->pinned.begin(), st->pinned.end(), 0) != st->pinned.end()) return direct();
+    const size_t capacity = std::min(st->jobs.capacity(), st->ready_cap);
+    if (!Policy::readers(0, capacity, st->threads.size())) return direct();
+    if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok ||
+        !Policy::room(basalt::platform::available_memory(), basalt::platform::ram_reserve(), rt_.slot_kv_bytes(0)))
+        return direct();
+
+    const auto n = rt_.g.n_expert;
+    const auto& layout = basalt::kernels::cpu::expert_layout();
+    uint64_t mapped = 0, total = 0;
+    for (const auto& entry : p.lent) {
+        const auto i = entry.first;
+        const auto bytes = layout.blob_size(i / n, i % n);
+        total += bytes;
+        if (!rt_.src.resident_blob(i / n, i % n)) mapped += bytes;
+    }
+    if (!Policy::eligible(mapped, total)) return direct();
+    const int readers = Policy::readers(mapped, capacity, st->threads.size());
+    struct Stop {
+        Stager* pool;
+        ~Stop() { pool->finish(); }
+    } stop{st};
+    size_t samples = 0, scan = 0;
+    uint64_t sent = 0;
+    int64_t elapsed = 0;
+    int j = 0;
+    bool staged = false, sampling = true;
+    for (size_t pos = 0; pos < p.lent.size(); ++pos) {
+        const auto [i, slot] = p.lent[pos];
+        const auto bytes = layout.blob_size(i / n, i % n);
+        const bool file = (sampling || staged) && !rt_.src.resident_blob(i / n, i % n);
+        if (!staged || !file) {
+            const auto* src = rt_.src.blob(i / n, i % n);
+            if (!src) { e = "missing refill source"; return false; }
+            const auto start = file ? refill_us() : 0;
+            if (!p.cache->fill_slot_queued(slot, src, e, bytes)) return false;
+            if (file) {
+                elapsed += refill_us() - start;
+                sent += bytes;
+                if (++samples == Policy::sample) {
+                    sampling = false;
+                    staged = Policy::slow(mapped, sent, elapsed);
+                    scan = pos + 1;
+                }
+            }
+            continue;
+        }
+
+        // Reuse the last prefill job list without growing it. The per-buffer
+        // DMA events also protect the first jobs of the following batch.
+        if (j == 0 || size_t(j) == st->jobs.size()) {
+            st->finish();
+            auto jobs = std::move(st->jobs);
+            jobs.clear();
+            for (; scan < p.lent.size() && jobs.size() < capacity; ++scan) {
+                const auto id = p.lent[scan].first;
+                const auto layer = id / n;
+                const int32_t expert = (int32_t) (id % n);
+                if (rt_.src.resident_blob(layer, expert)) continue;
+                const auto* src = rt_.src.blob(layer, expert);
+                if (!src) { st->jobs = std::move(jobs); e = "missing refill source"; return false; }
+                jobs.push_back(basalt::prefill::make_job(rt_.src, layer, expert, src, layout.blob_size(layer, expert)));
+            }
+            if (jobs.empty()) { st->jobs = std::move(jobs); e = "inconsistent refill plan"; return false; }
+            st->start(std::move(jobs), readers);
+            j = 0;
+        }
+        const auto* src = st->wait_refill(j);
+        if (!src) { e = "refill transfer fence failed"; return false; }
+        if (!p.cache->fill_slot_queued(slot, src, e, bytes)) return false;
+        const auto rc = cudaEventRecord(st->dma_done[j % st->kRing], (cudaStream_t) 0);
+        if (rc != cudaSuccess) { e = cudaGetErrorString(rc); return false; }
+        st->issued.store(++j, std::memory_order_release);
+        if (j % 16 == 0 || size_t(j) == st->jobs.size()) {
+            const auto status = cudaStreamQuery((cudaStream_t) 0);
+            if (status != cudaSuccess && status != cudaErrorNotReady) { e = cudaGetErrorString(status); return false; }
+        }
+    }
+    return true;
+}
+
+// Publish no slot until the entire transfer has landed. A failed restore
+// remains visible to the next consumer even when end_prompt returns void.
+bool PromptRead::refill_guarded(PfPart& p, std::string& e) {
+    if (rt_.refill_failed_) { e = "expert recovery incomplete"; return false; }
+    const basalt::core::OnDevice on(p.dev);
+    rt_.refill_failed_ = true;
+    if (!refill_staged(p, e)) {
+        const auto cause = e;
+        if (!p.cache->sync_queued(e)) return false;
+        const auto status = cudaDeviceSynchronize();
+        if (status != cudaSuccess) { e = cudaGetErrorString(status); return false; }
+        (void) cudaGetLastError();
+        basalt::log::warn("basalt batch", "retrying expert restore directly: %s", cause.c_str());
+        e.clear();
+        if (!refill_issue(p, e, false)) {
+            std::string drain;
+            if (!p.cache->sync_queued(drain)) e += "; " + drain;
+            return false;
+        }
+    }
+    if (!p.cache->sync_queued(e)) return false;
+    for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
+    if (rt_.d_res) {
+        const auto status = rt_.res_put(rt_.d_res);
+        if (status != cudaSuccess) {
+            for (const auto& entry : p.lent) rt_.host_res[(size_t) entry.first] = basalt::core::kNotResident;
+            e = std::string("expert residency upload: ") + cudaGetErrorString(status);
+            return false;
+        }
+    }
+    p.lent.clear();
+    p.lent_chunk = 0;
+    rt_.refill_failed_ = false;
     return true;
 }
 
@@ -120,6 +256,11 @@ void PromptRead::free_own(PfPart& p) {
 // with several stages every stage's copies go out first (each card on its own link), then each is waited
 // for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
 bool PromptRead::refill(std::string& e) {
+    static const bool enabled = basalt::core::exp_flag("idle_flow") == 1.0;
+    if (enabled && !ov_copied && rt_.loan_part_complete_ && rt_.pf_parts.size() == 1 &&
+        !rt_.pf_parts[0].lent.empty() && rt_.srcp == &rt_.src && rt_.stages.empty() &&
+        !rt_.peer.valid() && rt_.xpeers.empty() && rt_.o.batch == 1)
+        return refill_guarded(rt_.pf_parts[0], e);
     int64_t n_lent = 0, n_parts = 0;
     for (PfPart& p : rt_.pf_parts)
         if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
@@ -236,6 +377,7 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
 }
 
 bool Engine::finish_loan_return(bool wait, std::string& e) {
+    if (refill_failed_) { e = "expert recovery incomplete"; return false; }
     LoanReturn& job = loan_return_;
     if (!job.state.active() && !job.residency_pending) return true;
     const basalt::core::OnDevice on(0);
@@ -640,6 +782,7 @@ void Engine::release_kept_own() {
 }
 
 bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool release_own) {
+    if (rt_.refill_failed_) { e = "expert recovery incomplete"; return false; }
     if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0], hist)) && !refill(e)) return false;
     rt_.loan_part_complete_ = false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any

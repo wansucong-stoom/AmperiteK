@@ -231,6 +231,7 @@ private:
     struct LoanEvents;
     bool loan_return_ready_ = false;
     bool loan_part_complete_ = false;   // the batched read and its side consumers drained
+    bool refill_failed_ = false;   // an incomplete restore must never reach another window
     bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);
     void copy_loan_batches(const std::vector<const uint8_t*>& blobs);
     bool finish_loan_return(bool wait, std::string& e);

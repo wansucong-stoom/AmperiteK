@@ -22,6 +22,7 @@ uint64_t Engine::row_hash(int c, int t) {
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool Engine::round_begin(int running, std::string& e) {
+    if (refill_failed_) { e = "expert recovery incomplete"; return false; }
     if (loan_return_.residency_pending && !finish_loan_return(true, e)) return false;
     if (pipe_since_upkeep_ > 0) {   // round_begin runs only on the serial path, so a count here is exactly one drain
         ++bt_drain;

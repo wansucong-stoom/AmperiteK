@@ -46,8 +46,11 @@ struct PrefillStats {
 namespace basalt::core { class MtpDrafter; }
 namespace basalt::prefill {
 
+struct Stager;
 class Prefill {
 public:
+    /// Borrow the existing transfer pool only after the prompt and its consumers have drained.
+    Stager* idle_stager();
     /// The draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
     /// (device) and `next_tokens` (host: the token at cell+1), in batches through this path's GEMMs and its idle
     /// scratch - call it from on_chunk.  false with `err` empty: not applicable here (a hybrid K/V, another

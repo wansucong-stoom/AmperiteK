@@ -21,6 +21,7 @@ using namespace detail;
 
 // src/models/qwen4exp/prefill/lifecycle.cpp - see include/basalt/models/qwen4exp/prefill/prefill.hpp.
 Prefill::Prefill() : impl_(new Impl) {}
+Stager* Prefill::idle_stager() { return impl_->stager.get(); }
 Prefill::~Prefill() { release(); }
 
 void Prefill::reset() {

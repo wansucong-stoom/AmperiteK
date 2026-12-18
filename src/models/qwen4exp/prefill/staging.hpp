@@ -55,6 +55,7 @@ struct Stager {
     std::atomic<int> issued{0}, active{0};
     std::atomic<bool> abort{false};
     uint32_t gen = 0;
+    int refill_readers = 0;
     bool quit = false;
     std::mutex mu;
     std::condition_variable cv;
@@ -76,7 +77,7 @@ struct Stager {
             }
             if (cudaEventCreateWithFlags(&dma_done[i], cudaEventDisableTiming) != cudaSuccess) return false;
         }
-        for (int t = 0; t < nthreads; ++t) threads.emplace_back([this] { work(); });
+        for (int t = 0; t < nthreads; ++t) threads.emplace_back([this, t] { work(t); });
         return true;
     }
     ~Stager() {
@@ -90,15 +91,18 @@ struct Stager {
         for (size_t i = 0; i < buf.size(); ++i)
             if (buf[i] && i < pinned.size() && pinned[i]) cudaFreeHost(buf[i]);
     }
-    void work() {
+    void work(int reader) {
         cudaSetDevice(device);
         uint32_t seen = 0;
         for (;;) {
+            bool refill;
             {
                 std::unique_lock<std::mutex> lk(mu);
                 cv.wait(lk, [&] { return quit || gen != seen; });
                 if (quit) return;
                 seen = gen;
+                refill = refill_readers > 0;
+                if (refill && reader >= refill_readers) continue;
             }
             for (;;) {
                 active.fetch_add(1, std::memory_order_acq_rel);
@@ -115,7 +119,14 @@ struct Stager {
                 // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
                 // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
                 // was a ring entry the routing skipped (an event never recorded returns at once)
-                cudaEventSynchronize(dma_done[b]);
+                const auto status = cudaEventSynchronize(dma_done[b]);
+                if (refill && status != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ready[(size_t) j].store(-1, std::memory_order_release);
+                    ready[(size_t) j].notify_one();
+                    active.fetch_sub(1, std::memory_order_acq_rel);
+                    continue;
+                }
                 const Job& jb = jobs[(size_t) j];
                 if (jb.fd >= 0) {
                     if (!read_file(jb, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
@@ -125,6 +136,7 @@ struct Stager {
                     std::memcpy(buf[b], jb.src, jb.bytes);
                 }
                 ready[(size_t) j].store(1, std::memory_order_release);
+                if (refill) ready[(size_t) j].notify_one();
                 core::progress_beat();   // an expert's blob is on its way: the drive is behind us, not stopped
                 active.fetch_sub(1, std::memory_order_acq_rel);
             }
@@ -151,7 +163,7 @@ struct Stager {
         }
     }
     /// A layer's jobs; the previous layer's are finished (finish()).
-    void start(std::vector<Job>&& js) {
+    void start(std::vector<Job>&& js, int readers = 0) {
         if (js.empty()) return;
         std::lock_guard<std::mutex> lk(mu);
         jobs = std::move(js);
@@ -165,12 +177,21 @@ struct Stager {
             if (jobs[i].fd >= 0) any_file = true;
             else if (i < kAhead) basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
         }
-        while (any_file && (int) threads.size() < kIoThreads) threads.emplace_back([this] { work(); });
+        while (!readers && any_file && (int) threads.size() < kIoThreads) {
+            const int t = (int) threads.size();
+            threads.emplace_back([this, t] { work(t); });
+        }
+        refill_readers = readers;
         abort.store(false, std::memory_order_relaxed);
         issued.store(0);
         ++gen;
         head.store((uint64_t) gen << 32 | (uint64_t) jobs.size() << 16, std::memory_order_release);
         cv.notify_all();
+    }
+    /// A refill has one consumer. Wake it on either a completed read or a failed fence.
+    const uint8_t* wait_refill(int j) {
+        ready[(size_t) j].wait(0, std::memory_order_acquire);
+        return ready[(size_t) j].load(std::memory_order_acquire) > 0 ? buf[j % kRing] : nullptr;
     }
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
