@@ -102,6 +102,18 @@ After following the [upstream model instructions](https://github.com/Artiik373/a
 
 Run `./bin/basalt serve --config basalt_config.json` on Linux or `.\bin\basalt.exe serve --config basalt_config.json` on Windows. Open [the web console](http://127.0.0.1:8080/) or use `http://127.0.0.1:8080/v1` as the OpenAI-compatible base URL. An existing config may specify a different port.
 
+### Optional: MTP for code edits
+
+**Off by default.** When an edit copies a long stretch of the input, Qwen4 can skip later draft steps if the first prediction matches the source. The main model still verifies the proposed tokens. This requires single-slot serving, MTP 8 and greedy decoding (for example, `temperature: 0`).
+
+To try it, merge these settings into the existing `engine` object in `basalt_config.json` and restart the server:
+
+```json
+{ "max-running": 1, "drafter": "mtp", "spec": 8, "exp": "mtp_copy=1" }
+```
+
+Check for `exp=mtp_copy=1` in the startup log. To disable it, change the value to `mtp_copy=0` and restart. If the edit ends before the source does, a later sampled reply can differ even at the same seed. [Results and limitations](#mtp-copy-experiment)
+
 ### Optional: switch output heads
 
 For a compatible Qwen4 base, the [converter](docs/configuration/lora-head.md) verifies the checkpoint against the pack, applies a PEFT `lm_head` update in FP32, then writes a complete Q8_0 output matrix to `.aklora`. The base stays read-only. Set `lora-head` on a model entry or use `lora-directory` with an alias to register several heads.
@@ -166,6 +178,17 @@ The drafter now uses the active slot's token history for PLE read-ahead. CPU exp
 The observed decode change was +29.18% vs original and +0.79% vs published. The latter pairs disagreed (−3.00%, +4.56%). Peak combined RSS and mean device use exceeded the published build's by 60 and 32 MiB. Neither comparison passed all memory and clock checks.
 
 In a separate [571-turn replay](docs/precision/amperitek-slot.md#571-turns-decode-timing-disabled) at **140,379–141,286 input tokens**, the original, published and `cd2adaeb` builds reached **94.283 / 117.114 / 124.491 tok/s** (161.37 / 161.02 / 161.30 W). All six runs matched on 1,561 generated IDs, 687 windows and tool arguments. Both pairs improved over the published build (+6.18%, +6.42%), but mean device use rose 11 MiB and the memory clock differed by 1.65%. The two replays used different builds and expert placements. Neither establishes a controlled speedup at unchanged memory use.
+
+### MTP copy experiment
+
+On 2026-12-18, the [single-slot experiment](docs/precision/amperitek-copy.md) ran on the RTX 3080 Ti Laptop GPU. Given 104,286 input tokens, Qwen4 renamed a C++ class and omitted an appendix. Every run produced **the same 439 tokens in 70 verification windows**.
+
+| Development comparison | Reference → experiment (tok/s) | Change | Mean power limit (W) |
+| --- | ---: | ---: | ---: |
+| First series | 184.35 → 199.16 | +8.03% | 157.68 → 159.23 |
+| Reverse order | 190.52 → 200.27 | +5.12% | 150.80 → 150.78 |
+
+Tool arguments, the edit and the numeric follow-up matched. In the reverse series, engine dedicated VRAM was 12,131.26 MiB in both builds during the edit. Even with matched model-file page releases, peak combined engine and server RSS rose by 1.86 MiB. Thermal throttling also occurred. These tests establish neither a general chat speedup nor unchanged memory use.
 
 ---
 
