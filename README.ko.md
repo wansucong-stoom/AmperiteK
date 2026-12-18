@@ -7,11 +7,12 @@
 **NVIDIA Ampere GPU(`sm_86`)에서 Qwen4-35B-A3B를 로컬로 실행하기 위한 [Amperite](https://github.com/Artiik373/amperite) 호환 포크입니다.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![Engine v0.2.1](https://img.shields.io/badge/engine-v0.2.1-2563eb?style=flat-square)](CHANGELOG.md)
 ![CUDA 13](https://img.shields.io/badge/CUDA-13-76b900?style=flat-square&logo=nvidia&logoColor=white)
 ![Ampere sm_86](https://img.shields.io/badge/Arch-Ampere%20sm__86-76b900?style=flat-square)
 ![Platforms](https://img.shields.io/badge/OS-Linux%20%7C%20Windows%20x64-475569?style=flat-square)
 
-[모델 준비](#모델-준비) · [설치와 실행](#설치와-실행) · [최적화 원리](#최적화-원리) · [개발 시험 결과](#개발-시험-결과) · [기술 문서](#기술-문서)
+[버전 기록](CHANGELOG.md) · [최근 커밋](https://github.com/wansucong-stoom/AmperiteK/commits/main/) · [모델 준비](#모델-준비) · [설치와 실행](#설치와-실행) · [최적화 원리](#최적화-원리) · [개발 시험 결과](#개발-시험-결과) · [기술 문서](#기술-문서)
 
 </div>
 

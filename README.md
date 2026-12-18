@@ -7,11 +7,12 @@
 **An [Amperite](https://github.com/Artiik373/amperite) fork for local Qwen4-35B-A3B inference on NVIDIA Ampere GPUs (`sm_86`).**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![Engine v0.2.1](https://img.shields.io/badge/engine-v0.2.1-2563eb?style=flat-square)](CHANGELOG.md)
 ![CUDA 13](https://img.shields.io/badge/CUDA-13-76b900?style=flat-square&logo=nvidia&logoColor=white)
 ![Ampere sm_86](https://img.shields.io/badge/Arch-Ampere%20sm__86-76b900?style=flat-square)
 ![Platforms](https://img.shields.io/badge/OS-Linux%20%7C%20Windows%20x64-475569?style=flat-square)
 
-[Models](#models) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Development tests](#development-tests) · [Docs](#documentation)
+[Version history](CHANGELOG.md) · [Latest commits](https://github.com/wansucong-stoom/AmperiteK/commits/main/) · [Models](#models) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Development tests](#development-tests) · [Docs](#documentation)
 
 </div>
 
